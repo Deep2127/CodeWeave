@@ -1,0 +1,91 @@
+const Project = require("../models/Project");
+const Room = require("../models/Room");
+const RoomMember = require("../models/RoomMember");
+
+const createProject = async (req, res) => {
+    try {
+        const { roomId, name } = req.body;
+
+        if (!roomId || !name) {
+            return res.status(400).json({
+                message: "Room ID and project name are required"
+            });
+        }
+
+        const room = await Room.findOne({ roomId });
+
+        if (!room) {
+            return res.status(404).json({
+                message: "Room not found"
+            });
+        }
+
+        const member = await RoomMember.findOne({
+            roomId: room._id,
+            userId: req.userId
+        });
+
+        if (!member) {
+            return res.status(403).json({
+                message: "You are not a member of this room"
+            });
+        }
+
+        const project = await Project.create({
+            roomId: room._id,
+            name,
+            ownerId: req.userId
+        });
+
+        res.status(201).json({
+            message: "Project created successfully",
+            project
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+const getProjects = async (req, res) => {
+    try {
+        const { roomId } = req.params;
+
+        const room = await Room.findOne({ roomId });
+
+        if (!room) {
+            return res.status(404).json({
+                message: "Room not found"
+            });
+        }
+
+        const member = await RoomMember.findOne({
+            roomId: room._id,
+            userId: req.userId
+        });
+
+        if (!member) {
+            return res.status(403).json({
+                message: "You are not a member of this room"
+            });
+        }
+
+        const projects = await Project.find({
+            roomId: room._id
+        });
+
+        res.json({
+            projects
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+module.exports = {
+    createProject,
+    getProjects
+};
