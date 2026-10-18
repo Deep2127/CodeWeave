@@ -111,4 +111,27 @@ const getRoom = async (req, res) => {
     }
 };
 
-module.exports = { createRoom,joinRoom,getRoom };
+const getMyRooms = async (req, res) => {
+    try {
+        const memberships = await RoomMember.find({
+            userId: req.userId
+        }).populate("roomId");
+
+        const rooms = memberships.map((membership) => ({
+            roomId: membership.roomId.roomId,
+            name: membership.roomId.name,
+            role: membership.role,
+            createdAt: membership.roomId.createdAt
+        }));
+
+        res.json({
+            rooms
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+module.exports = { createRoom,joinRoom,getRoom,getMyRooms };
