@@ -5,68 +5,90 @@ import { Link, useParams } from "react-router-dom";
 function Room()
 {
     const { roomId } = useParams();
+
     const [room,setRoom] = useState(null);
     const [projects,setProjects] = useState([]);
     const [message,setMessage] = useState("");
     const [loading,setLoading] = useState(true);
 
-    const fetchRoomData = async () => {
-        try
-        {
-            const token = localStorage.getItem("token");
-
-            if(!token)
-            {
-                window.location.href = "/login";
-                return;
-            }
-
-            const headers = {
-                Authorization:`Bearer ${token}`
-            };
-
-            const roomResponse = await fetch(
-                `http://localhost:5000/api/rooms/${roomId}`,
-                { headers }
-            );
-
-            const roomData = await roomResponse.json();
-
-            if(!roomResponse.ok)
-            {
-                setMessage(roomData.message || "Unable to load room");
-                return;
-            }
-
-            setRoom(roomData.room);
-
-            const projectResponse = await fetch(
-                `http://localhost:5000/api/projects/${roomId}`,
-                { headers }
-            );
-
-            const projectData = await projectResponse.json();
-
-            if(!projectResponse.ok)
-            {
-                setMessage(projectData.message || "Unable to load projects");
-                return;
-            }
-
-            setProjects(projectData.projects);
-        }
-        catch(error)
-        {
-            setMessage("Unable to connect to server");
-        }
-        finally
-        {
-            setLoading(false);
-        }
-    };
-
     useEffect(() => {
+        let cancelled = false;
+
+        const fetchRoomData = async () => {
+            setLoading(true);
+            setMessage("");
+            setRoom(null);
+            setProjects([]);
+
+            try
+            {
+                const token = localStorage.getItem("token");
+
+                if(!token)
+                {
+                    window.location.href = "/login";
+                    return;
+                }
+
+                const headers = {
+                    Authorization:`Bearer ${token}`
+                };
+
+                const roomResponse = await fetch(
+                    `http://localhost:5000/api/rooms/${roomId}`,
+                    { headers }
+                );
+
+                const roomData = await roomResponse.json();
+
+                if(!roomResponse.ok)
+                {
+                    if(!cancelled)
+                        setMessage(roomData.message || "Unable to load room");
+
+                    return;
+                }
+
+                if(cancelled)
+                    return;
+
+                setRoom(roomData.room);
+
+                const projectResponse = await fetch(
+                    `http://localhost:5000/api/projects/${roomId}`,
+                    { headers }
+                );
+
+                const projectData = await projectResponse.json();
+
+                if(!projectResponse.ok)
+                {
+                    if(!cancelled)
+                        setMessage(projectData.message || "Unable to load projects");
+
+                    return;
+                }
+
+                if(!cancelled)
+                    setProjects(projectData.projects || []);
+            }
+            catch
+            {
+                if(!cancelled)
+                    setMessage("Unable to connect to server");
+            }
+            finally
+            {
+                if(!cancelled)
+                    setLoading(false);
+            }
+        };
+
         fetchRoomData();
+
+        return () => {
+            cancelled = true;
+        };
     },[roomId]);
 
     const createProject = async () => {
@@ -78,6 +100,12 @@ function Room()
         try
         {
             const token = localStorage.getItem("token");
+
+            if(!token)
+            {
+                window.location.href = "/login";
+                return;
+            }
 
             const response = await fetch(
                 "http://localhost:5000/api/projects",
@@ -109,7 +137,7 @@ function Room()
 
             setMessage("Project created successfully");
         }
-        catch(error)
+        catch
         {
             setMessage("Unable to connect to server");
         }
@@ -167,11 +195,13 @@ function Room()
                                         key={project._id}
                                     >
                                         <h3>{project.name}</h3>
+
                                         <p>
                                             Created: {new Date(
                                                 project.createdAt
                                             ).toLocaleDateString()}
                                         </p>
+
                                         <p>Open project →</p>
                                     </Link>
                                 ))}

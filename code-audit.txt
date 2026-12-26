@@ -1,0 +1,2216 @@
+﻿
+========== server\server.js ==========
+
+const express = require("express");
+const http = require("http");
+const cors = require("cors");
+const fetch = global.fetch;
+require("dotenv").config();
+
+const connectDB = require("./config/db");
+const authRoutes = require("./routes/authRoutes");
+const roomRoutes = require("./routes/roomRoutes");
+const projectRoutes = require("./routes/projectRoutes");
+const fileRoutes = require("./routes/fileRoutes");
+const authMiddleware = require("./middleware/authMiddleware");
+const attachCollaborationSockets = require("./sockets/collaborationSocket");
+
+const app = express();
+const httpServer = http.createServer(app);
+attachCollaborationSockets(httpServer);
+
+app.use(cors());
+app.use(express.json({ limit:"64kb" }));
+
+app.use("/api/auth",authRoutes);
+app.use("/api/rooms",roomRoutes);
+app.use("/api/projects",projectRoutes);
+app.use("/api/files",fileRoutes);
+
+app.get("/",(req,res) =>
+{
+    res.json({
+        message:"CodeWeave API is running"
+    });
+});
+
+app.post("/api/execute",authMiddleware,async (req,res) =>
+{
+    const { code, language, input = "" } = req.body;
+
+    if(language !== "cpp")
+    {
+        return res.status(400).json({
+            message:"Only C++ execution is supported currently"
+        });
+    }
+
+    if(typeof code !== "string" || code.length === 0)
+    {
+        return res.status(400).json({
+            message:"Code is required"
+        });
+    }
+
+    if(typeof input !== "string" || input.length > 10000)
+    {
+        return res.status(400).json({
+            message:"Input must be text no longer than 10000 characters"
+        });
+    }
+
+    try
+    {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(),12000);
+
+        let executionResponse;
+
+        try
+        {
+            executionResponse = await fetch(
+                "http://127.0.0.1:5001/execute",
+                {
+                    method:"POST",
+                    headers:{
+                        "Content-Type":"application/json"
+                    },
+                    body:JSON.stringify({
+                        code,
+                        language,
+                        input
+                    }),
+                    signal:controller.signal
+                }
+            );
+        }
+        finally
+        {
+            clearTimeout(timeout);
+        }
+
+        const result = await executionResponse.json();
+
+        return res.status(executionResponse.status).json(result);
+    }
+    catch(error)
+    {
+        if(error.name === "AbortError")
+        {
+            return res.status(408).json({
+                message:"Code execution timed out"
+            });
+        }
+
+        console.error("Code execution request failed:",error.message);
+
+        return res.status(502).json({
+            message:"Unable to reach the execution service. Make sure it is running on port 5001."
+        });
+    }
+});
+
+const PORT = process.env.PORT || 5000;
+
+connectDB();
+
+httpServer.listen(PORT,() =>
+{
+    console.log(`Server running on port ${PORT}`);
+});
+
+========== server\config\db.js ==========
+const mongoose = require("mongoose");
+
+const connectDB = async () => {
+    try {
+        await mongoose.connect(process.env.MONGODB_URI);
+        console.log("MongoDB connected");
+    } catch (error) {
+        console.error("MongoDB connection failed:", error.message);
+        process.exit(1);
+    }
+};
+
+module.exports = connectDB;
+
+========== server\sockets\collaborationSocket.js ==========
+const jwt = require("jsonwebtoken");
+const { Server } = require("socket.io");
+const File = require("../models/File");
+const Project = require("../models/Project");
+const RoomMember = require("../models/RoomMember");
+
+const fileRoom = (fileId) => `file:${fileId}`;
+
+function attachCollaborationSockets(httpServer) {
+    const io = new Server(httpServer, {
+        cors: { origin: "*" }
+    });
+
+    io.use((socket, next) => {
+        try {
+            const token = socket.handshake.auth?.token;
+            if (!token) return next(new Error("Authentication required"));
+            const decoded = jwt.verify(token, process.env.JWT_SECRET);
+            socket.userId = String(decoded.userId);
+            next();
+        } catch (error) {
+            next(new Error("Invalid or expired token"));
+        }
+    });
+
+    io.on("connection", (socket) => {
+        socket.on("file:join", async (fileId, acknowledge = () => {}) => {
+            try {
+                const file = await File.findById(fileId);
+                if (!file) return acknowledge({ error: "File not found" });
+
+                const project = await Project.findById(file.projectId);
+                if (!project) return acknowledge({ error: "Project not found" });
+
+                const member = await RoomMember.findOne({
+                    roomId: project.roomId,
+                    userId: socket.userId
+                });
+                if (!member) return acknowledge({ error: "You are not a member of this room" });
+
+                if (socket.activeFileRoom) socket.leave(socket.activeFileRoom);
+                socket.activeFileRoom = fileRoom(fileId);
+                socket.join(socket.activeFileRoom);
+                acknowledge({ content: file.content || "" });
+            } catch (error) {
+                acknowledge({ error: "Unable to join file" });
+            }
+        });
+
+        socket.on("file:change", async ({ fileId, content } = {}, acknowledge = () => {}) => {
+            try {
+                if (typeof content !== "string" || content.length > 1_000_000) {
+                    return acknowledge({ error: "File content is invalid or too large" });
+                }
+
+                const room = fileRoom(fileId);
+                if (!fileId || socket.activeFileRoom !== room) {
+                    return acknowledge({ error: "Join this file before editing" });
+                }
+
+                const file = await File.findById(fileId);
+                if (!file) return acknowledge({ error: "File not found" });
+                const project = await Project.findById(file.projectId);
+                const member = project && await RoomMember.findOne({
+                    roomId: project.roomId,
+                    userId: socket.userId
+                });
+                if (!member) return acknowledge({ error: "You are not a member of this room" });
+
+                file.content = content;
+                await file.save();
+                socket.to(room).emit("file:changed", {
+                    fileId,
+                    content,
+                    updatedAt: file.updatedAt
+                });
+                acknowledge({ ok: true, updatedAt: file.updatedAt });
+            } catch (error) {
+                acknowledge({ error: "Unable to save file changes" });
+            }
+        });
+
+        socket.on("disconnect", () => {
+            socket.activeFileRoom = null;
+        });
+    });
+
+    return io;
+}
+
+module.exports = attachCollaborationSockets;
+
+========== server\controllers\authController.js ==========
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
+const User = require("../models/User");
+
+const register = async (req, res) => {
+    try {
+        const { username, email, password } = req.body;
+
+        if (!username || !email || !password) {
+            return res.status(400).json({
+                message: "All fields are required"
+            });
+        }
+
+        const existingUser = await User.findOne({
+            $or: [{ username }, { email }]
+        });
+
+        if (existingUser) {
+            return res.status(409).json({
+                message: "Username or email already exists"
+            });
+        }
+
+        const hashedPassword = await bcrypt.hash(password, 10);
+
+        const user = await User.create({
+            username,
+            email,
+            password: hashedPassword
+        });
+
+        res.status(201).json({
+            message: "User registered successfully",
+            user: {
+                id: user._id,
+                username: user.username,
+                email: user.email
+            }
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+const login = async (req, res) => {
+    try {
+        const { email, password } = req.body;
+
+        const user = await User.findOne({ email });
+
+        if (!user || !(await bcrypt.compare(password, user.password))) {
+            return res.status(401).json({
+                message: "Invalid email or password"
+            });
+        }
+
+        const token = jwt.sign(
+            { userId: user._id },
+            process.env.JWT_SECRET,
+            { expiresIn: "1d" }
+        );
+
+        res.json({
+            message: "Login successful",
+            token,
+            user: {
+                id: user._id,
+                username: user.username,
+                email: user.email
+            }
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+const getMe = async (req, res) => {
+    try {
+        const user = await User.findById(req.userId).select("-password");
+
+        if (!user) {
+            return res.status(404).json({
+                message: "User not found"
+            });
+        }
+
+        res.json(user);
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+module.exports = {register,login,getMe};
+
+========== server\controllers\roomController.js ==========
+const crypto = require("crypto");
+const Room = require("../models/Room");
+const RoomMember = require("../models/RoomMember");
+
+const createRoom = async (req, res) => {
+    try {
+        const { name } = req.body;
+
+        if (!name) {
+            return res.status(400).json({
+                message: "Room name is required"
+            });
+        }
+
+        const roomId = crypto.randomBytes(4).toString("hex");
+
+        const room = await Room.create({
+            roomId,
+            ownerId: req.userId,
+            name
+        });
+
+        await RoomMember.create({
+            roomId: room._id,
+            userId: req.userId,
+            role: "owner"
+        });
+
+        res.status(201).json({
+            message: "Room created successfully",
+            room
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+const joinRoom = async (req, res) => {
+    try {
+        const { roomId } = req.params;
+
+        const room = await Room.findOne({ roomId });
+
+        if (!room) {
+            return res.status(404).json({
+                message: "Room not found"
+            });
+        }
+
+        const existingMember = await RoomMember.findOne({
+            roomId: room._id,
+            userId: req.userId
+        });
+
+        if (existingMember) {
+            return res.status(409).json({
+                message: "Already a member of this room"
+            });
+        }
+
+        await RoomMember.create({
+            roomId: room._id,
+            userId: req.userId,
+            role: "member"
+        });
+
+        res.json({
+            message: "Joined room successfully",
+            room
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+const getRoom = async (req, res) => {
+    try {
+        const { roomId } = req.params;
+
+        const room = await Room.findOne({ roomId });
+
+        if (!room) {
+            return res.status(404).json({
+                message: "Room not found"
+            });
+        }
+
+        const member = await RoomMember.findOne({
+            roomId: room._id,
+            userId: req.userId
+        });
+
+        if (!member) {
+            return res.status(403).json({
+                message: "You are not a member of this room"
+            });
+        }
+
+        res.json({
+            room,
+            role: member.role
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+const getMyRooms = async (req, res) => {
+    try {
+        const memberships = await RoomMember.find({
+            userId: req.userId
+        }).populate("roomId");
+
+        const rooms = memberships.map((membership) => ({
+            roomId: membership.roomId.roomId,
+            name: membership.roomId.name,
+            role: membership.role,
+            createdAt: membership.roomId.createdAt
+        }));
+
+        res.json({
+            rooms
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+module.exports = { createRoom,joinRoom,getRoom,getMyRooms };
+
+========== server\controllers\projectController.js ==========
+const Project = require("../models/Project");
+const Room = require("../models/Room");
+const RoomMember = require("../models/RoomMember");
+
+const createProject = async (req, res) => {
+    try {
+        const { roomId, name } = req.body;
+
+        if (!roomId || !name) {
+            return res.status(400).json({
+                message: "Room ID and project name are required"
+            });
+        }
+
+        const room = await Room.findOne({ roomId });
+
+        if (!room) {
+            return res.status(404).json({
+                message: "Room not found"
+            });
+        }
+
+        const member = await RoomMember.findOne({
+            roomId: room._id,
+            userId: req.userId
+        });
+
+        if (!member) {
+            return res.status(403).json({
+                message: "You are not a member of this room"
+            });
+        }
+
+        const project = await Project.create({
+            roomId: room._id,
+            name,
+            ownerId: req.userId
+        });
+
+        res.status(201).json({
+            message: "Project created successfully",
+            project
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+const getProjects = async (req, res) => {
+    try {
+        const { roomId } = req.params;
+
+        const room = await Room.findOne({ roomId });
+
+        if (!room) {
+            return res.status(404).json({
+                message: "Room not found"
+            });
+        }
+
+        const member = await RoomMember.findOne({
+            roomId: room._id,
+            userId: req.userId
+        });
+
+        if (!member) {
+            return res.status(403).json({
+                message: "You are not a member of this room"
+            });
+        }
+
+        const projects = await Project.find({
+            roomId: room._id
+        });
+
+        res.json({
+            projects
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+module.exports = {
+    createProject,
+    getProjects
+};
+
+========== server\controllers\fileController.js ==========
+const File = require("../models/File");
+const Project = require("../models/Project");
+const RoomMember = require("../models/RoomMember");
+
+const createFile = async (req, res) => {
+    try {
+        const { projectId, name, language } = req.body;
+
+        if (!projectId || !name || !language) {
+            return res.status(400).json({
+                message: "Project ID, file name and language are required"
+            });
+        }
+
+        const project = await Project.findById(projectId);
+
+        if (!project) {
+            return res.status(404).json({
+                message: "Project not found"
+            });
+        }
+
+        const member = await RoomMember.findOne({
+            roomId: project.roomId,
+            userId: req.userId
+        });
+
+        if (!member) {
+            return res.status(403).json({
+                message: "You are not a member of this room"
+            });
+        }
+
+        const file = await File.create({
+            projectId,
+            name,
+            language,
+            content: ""
+        });
+
+        res.status(201).json({
+            message: "File created successfully",
+            file
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+const getFiles = async (req, res) => {
+    try {
+        const { projectId } = req.params;
+
+        const project = await Project.findById(projectId);
+
+        if (!project) {
+            return res.status(404).json({
+                message: "Project not found"
+            });
+        }
+
+        const member = await RoomMember.findOne({
+            roomId: project.roomId,
+            userId: req.userId
+        });
+
+        if (!member) {
+            return res.status(403).json({
+                message: "You are not a member of this room"
+            });
+        }
+
+        const files = await File.find({ projectId });
+
+        res.json({
+            files
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+const updateFile = async (req, res) => {
+    try {
+        const { fileId } = req.params;
+        const { content } = req.body;
+
+        if (content === undefined) {
+            return res.status(400).json({
+                message: "File content is required"
+            });
+        }
+
+        const file = await File.findById(fileId);
+
+        if (!file) {
+            return res.status(404).json({
+                message: "File not found"
+            });
+        }
+
+        const project = await Project.findById(file.projectId);
+
+        if (!project) {
+            return res.status(404).json({
+                message: "Project not found"
+            });
+        }
+
+        const member = await RoomMember.findOne({
+            roomId: project.roomId,
+            userId: req.userId
+        });
+
+        if (!member) {
+            return res.status(403).json({
+                message: "You are not a member of this room"
+            });
+        }
+
+        file.content = content;
+        await file.save();
+
+        res.json({
+            message: "File updated successfully",
+            file
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+const deleteFile = async (req, res) => {
+    try {
+        const { fileId } = req.params;
+
+        const file = await File.findById(fileId);
+
+        if (!file) {
+            return res.status(404).json({
+                message: "File not found"
+            });
+        }
+
+        const project = await Project.findById(file.projectId);
+
+        if (!project) {
+            return res.status(404).json({
+                message: "Project not found"
+            });
+        }
+
+        const member = await RoomMember.findOne({
+            roomId: project.roomId,
+            userId: req.userId
+        });
+
+        if (!member) {
+            return res.status(403).json({
+                message: "You are not a member of this room"
+            });
+        }
+
+        await File.findByIdAndDelete(fileId);
+
+        res.json({
+            message: "File deleted successfully"
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+const renameFile = async (req, res) => {
+    try {
+        const { fileId } = req.params;
+        const { name } = req.body;
+
+        if (!name) {
+            return res.status(400).json({
+                message: "File name is required"
+            });
+        }
+
+        const file = await File.findById(fileId);
+
+        if (!file) {
+            return res.status(404).json({
+                message: "File not found"
+            });
+        }
+
+        const project = await Project.findById(file.projectId);
+
+        if (!project) {
+            return res.status(404).json({
+                message: "Project not found"
+            });
+        }
+
+        const member = await RoomMember.findOne({
+            roomId: project.roomId,
+            userId: req.userId
+        });
+
+        if (!member) {
+            return res.status(403).json({
+                message: "You are not a member of this room"
+            });
+        }
+
+        file.name = name;
+        await file.save();
+
+        res.json({
+            message: "File renamed successfully",
+            file
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Server error"
+        });
+    }
+};
+
+module.exports = {
+    createFile,
+    getFiles,
+    updateFile,
+    renameFile,
+    deleteFile
+};
+
+========== server\routes\authRoutes.js ==========
+const express = require("express");
+const { register, login, getMe } = require("../controllers/authController");
+const protect = require("../middleware/authMiddleware");
+
+const router = express.Router();
+
+router.post("/register", register);
+router.post("/login", login);
+router.get("/me", protect, getMe);
+
+module.exports = router;
+
+========== server\routes\roomRoutes.js ==========
+const express = require("express");
+const { createRoom, joinRoom, getRoom, getMyRooms } = require("../controllers/roomController");
+const protect = require("../middleware/authMiddleware");
+
+const router = express.Router();
+
+router.post("/", protect, createRoom);
+router.get("/", protect, getMyRooms);
+router.post("/:roomId/join", protect, joinRoom);
+router.get("/:roomId", protect, getRoom);
+
+module.exports = router;
+
+========== server\routes\projectRoutes.js ==========
+const express = require("express");
+const { createProject, getProjects } = require("../controllers/projectController");
+const protect = require("../middleware/authMiddleware");
+
+const router = express.Router();
+
+router.post("/", protect, createProject);
+router.get("/:roomId", protect, getProjects);
+
+module.exports = router;
+
+========== server\routes\fileRoutes.js ==========
+const express = require("express");
+const { createFile, getFiles, updateFile, deleteFile, renameFile } = require("../controllers/fileController");
+const protect = require("../middleware/authMiddleware");
+
+const router = express.Router();
+
+router.post("/", protect, createFile);
+router.get("/:projectId", protect, getFiles);
+router.put("/:fileId", protect, updateFile);
+router.delete("/:fileId", protect, deleteFile);
+router.patch("/:fileId/rename", protect, renameFile);
+
+module.exports = router;
+
+========== server\middleware\authMiddleware.js ==========
+const jwt = require("jsonwebtoken");
+
+const protect = (req, res, next) => {
+    try {
+        const token = req.headers.authorization?.split(" ")[1];
+
+        if (!token) {
+            return res.status(401).json({ message: "Authentication required" });
+        }
+
+        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+        req.userId = decoded.userId;
+
+        next();
+    } catch (error) {
+        return res.status(401).json({ message: "Invalid or expired token" });
+    }
+};
+
+module.exports = protect;
+
+========== server\models\User.js ==========
+const mongoose = require("mongoose");
+
+const userSchema = new mongoose.Schema(
+    {
+        username: {
+            type: String,
+            required: true,
+            unique: true,
+            trim: true
+        },
+
+        email: {
+            type: String,
+            required: true,
+            unique: true,
+            lowercase: true,
+            trim: true
+        },
+
+        password: {
+            type: String,
+            required: true
+        }
+    },
+    {
+        timestamps: true
+    }
+);
+
+module.exports = mongoose.model("User", userSchema);
+
+========== server\models\Room.js ==========
+const mongoose = require("mongoose");
+
+const roomSchema = new mongoose.Schema(
+    {
+        roomId: {
+            type: String,
+            required: true,
+            unique: true
+        },
+
+        ownerId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "User",
+            required: true
+        },
+
+        name: {
+            type: String,
+            required: true,
+            trim: true
+        }
+    },
+    {
+        timestamps: true
+    }
+);
+
+module.exports = mongoose.model("Room", roomSchema);
+
+========== server\models\RoomMember.js ==========
+const mongoose = require("mongoose");
+
+const roomMemberSchema = new mongoose.Schema(
+    {
+        roomId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "Room",
+            required: true
+        },
+
+        userId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "User",
+            required: true
+        },
+
+        role: {
+            type: String,
+            enum: ["owner", "member"],
+            default: "member"
+        }
+    },
+    {
+        timestamps: true
+    }
+);
+
+roomMemberSchema.index(
+    { roomId: 1, userId: 1 },
+    { unique: true }
+);
+
+module.exports = mongoose.model("RoomMember", roomMemberSchema);
+
+========== server\models\Project.js ==========
+const mongoose = require("mongoose");
+
+const projectSchema = new mongoose.Schema(
+    {
+        roomId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "Room",
+            required: true
+        },
+
+        name: {
+            type: String,
+            required: true,
+            trim: true
+        },
+
+        ownerId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "User",
+            required: true
+        }
+    },
+    {
+        timestamps: true
+    }
+);
+
+module.exports = mongoose.model("Project", projectSchema);
+
+========== server\models\File.js ==========
+const mongoose = require("mongoose");
+
+const fileSchema = new mongoose.Schema(
+    {
+        projectId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "Project",
+            required: true
+        },
+
+        name: {
+            type: String,
+            required: true,
+            trim: true
+        },
+
+        language: {
+            type: String,
+            required: true
+        },
+
+        content: {
+            type: String,
+            default: ""
+        }
+    },
+    {
+        timestamps: true
+    }
+);
+
+module.exports = mongoose.model("File", fileSchema);
+
+========== client\src\pages\Room.jsx ==========
+
+import { useEffect, useState } from "react";
+import { Link, useParams } from "react-router-dom";
+
+function Room()
+{
+    const { roomId } = useParams();
+    const [room,setRoom] = useState(null);
+    const [projects,setProjects] = useState([]);
+    const [message,setMessage] = useState("");
+    const [loading,setLoading] = useState(true);
+
+    const fetchRoomData = async () => {
+        try
+        {
+            const token = localStorage.getItem("token");
+
+            if(!token)
+            {
+                window.location.href = "/login";
+                return;
+            }
+
+            const headers = {
+                Authorization:`Bearer ${token}`
+            };
+
+            const roomResponse = await fetch(
+                `http://localhost:5000/api/rooms/${roomId}`,
+                { headers }
+            );
+
+            const roomData = await roomResponse.json();
+
+            if(!roomResponse.ok)
+            {
+                setMessage(roomData.message || "Unable to load room");
+                return;
+            }
+
+            setRoom(roomData.room);
+
+            const projectResponse = await fetch(
+                `http://localhost:5000/api/projects/${roomId}`,
+                { headers }
+            );
+
+            const projectData = await projectResponse.json();
+
+            if(!projectResponse.ok)
+            {
+                setMessage(projectData.message || "Unable to load projects");
+                return;
+            }
+
+            setProjects(projectData.projects);
+        }
+        catch(error)
+        {
+            setMessage("Unable to connect to server");
+        }
+        finally
+        {
+            setLoading(false);
+        }
+    };
+
+    useEffect(() => {
+        fetchRoomData();
+    },[roomId]);
+
+    const createProject = async () => {
+        const name = prompt("Enter project name");
+
+        if(!name || !name.trim())
+            return;
+
+        try
+        {
+            const token = localStorage.getItem("token");
+
+            const response = await fetch(
+                "http://localhost:5000/api/projects",
+                {
+                    method:"POST",
+                    headers:{
+                        "Content-Type":"application/json",
+                        Authorization:`Bearer ${token}`
+                    },
+                    body:JSON.stringify({
+                        roomId,
+                        name:name.trim()
+                    })
+                }
+            );
+
+            const data = await response.json();
+
+            if(!response.ok)
+            {
+                setMessage(data.message || "Unable to create project");
+                return;
+            }
+
+            setProjects((previousProjects) => [
+                ...previousProjects,
+                data.project
+            ]);
+
+            setMessage("Project created successfully");
+        }
+        catch(error)
+        {
+            setMessage("Unable to connect to server");
+        }
+    };
+
+    return (
+        <div className="dashboard">
+            <header className="dashboard-header">
+                <Link to="/dashboard" className="logo">
+                    CodeWeave
+                </Link>
+
+                <button
+                    onClick={() => {
+                        localStorage.removeItem("token");
+                        window.location.href = "/login";
+                    }}
+                >
+                    Logout
+                </button>
+            </header>
+
+            <main className="dashboard-content">
+                <Link to="/dashboard">
+                    â† Back to Dashboard
+                </Link>
+
+                {loading ? (
+                    <p>Loading room...</p>
+                ) : !room ? (
+                    <p>{message || "Room not found"}</p>
+                ) : (
+                    <>
+                        <h1>{room.name}</h1>
+                        <p>Room ID: {room.roomId}</p>
+
+                        <div className="dashboard-actions">
+                            <button onClick={createProject}>
+                                Create Project
+                            </button>
+                        </div>
+
+                        {message && <p>{message}</p>}
+
+                        <h2>Projects</h2>
+
+                        {projects.length === 0 ? (
+                            <p>No projects in this room yet.</p>
+                        ) : (
+                            <div className="room-list">
+                                {projects.map((project) => (
+                                    <Link
+                                        to={`/projects/${project._id}`}
+                                        className="room-card"
+                                        key={project._id}
+                                    >
+                                        <h3>{project.name}</h3>
+                                        <p>
+                                            Created: {new Date(
+                                                project.createdAt
+                                            ).toLocaleDateString()}
+                                        </p>
+                                        <p>Open project â†’</p>
+                                    </Link>
+                                ))}
+                            </div>
+                        )}
+                    </>
+                )}
+            </main>
+        </div>
+    );
+}
+
+export default Room;
+
+========== client\src\pages\Project.jsx ==========
+
+import { useEffect, useState, useCallback, useRef } from "react";
+import { io } from "socket.io-client";
+import Editor from "@monaco-editor/react";
+import { Link, useParams } from "react-router-dom";
+
+function Project()
+{
+    const { projectId } = useParams();
+
+    const [files,setFiles] = useState([]);
+    const [selectedFile,setSelectedFile] = useState(null);
+    const [content,setContent] = useState("");
+    const [message,setMessage] = useState("");
+    const [loading,setLoading] = useState(true);
+    const [saving,setSaving] = useState(false);
+    const [dirty,setDirty] = useState(false);
+
+    const [input,setInput] = useState("");
+    const [output,setOutput] = useState("");
+    const [executionError,setExecutionError] = useState("");
+    const [running,setRunning] = useState(false);
+    const [exitCode,setExitCode] = useState(null);
+    const [collaborationStatus,setCollaborationStatus] = useState("Connecting...");
+    const socketRef = useRef(null);
+    const changeTimerRef = useRef(null);
+    const applyingRemoteRef = useRef(false);
+    const activeFileId = selectedFile?._id;
+
+    const getHeaders = () => ({
+        Authorization:`Bearer ${localStorage.getItem("token")}`
+    });
+
+    useEffect(() => {
+        const fetchFiles = async () => {
+            try
+            {
+                const token = localStorage.getItem("token");
+
+                if(!token)
+                {
+                    window.location.href = "/login";
+                    return;
+                }
+
+                const response = await fetch(
+                    `http://localhost:5000/api/files/${projectId}`,
+                    { headers:getHeaders() }
+                );
+
+                const data = await response.json();
+
+                if(!response.ok)
+                {
+                    setMessage(data.message || "Unable to load files");
+                    return;
+                }
+
+                setFiles(data.files);
+            }
+            catch(error)
+            {
+                setMessage("Unable to connect to server");
+            }
+            finally
+            {
+                setLoading(false);
+            }
+        };
+
+        fetchFiles();
+    },[projectId]);
+
+    useEffect(() => {
+        if(!activeFileId) return;
+
+        const token = localStorage.getItem("token");
+        const socket = io("http://localhost:5000", { auth:{ token } });
+        socketRef.current = socket;
+        socket.on("connect", () => {
+            setCollaborationStatus("Connected");
+            socket.emit("file:join", activeFileId, (result) => {
+                if(result?.error) {
+                    setCollaborationStatus(result.error);
+                    return;
+                }
+            });
+        });
+        socket.on("connect_error", () => setCollaborationStatus("Live collaboration unavailable"));
+        socket.on("disconnect", () => setCollaborationStatus("Disconnected"));
+        socket.on("file:changed", (change) => {
+            if(change.fileId !== activeFileId) return;
+            applyingRemoteRef.current = true;
+            setContent(change.content);
+            setDirty(false);
+            setFiles((previous) => previous.map((file) =>
+                file._id === activeFileId ? { ...file, content:change.content } : file
+            ));
+            setSelectedFile((previous) => previous?._id === activeFileId
+                ? { ...previous, content:change.content } : previous
+            );
+            window.setTimeout(() => { applyingRemoteRef.current = false; }, 0);
+        });
+
+        return () => {
+            if(changeTimerRef.current) window.clearTimeout(changeTimerRef.current);
+            socket.disconnect();
+            socketRef.current = null;
+        };
+    },[activeFileId]);
+
+    const createFile = async () => {
+        const name = prompt("Enter file name, including extension");
+
+        if(!name || !name.trim())
+            return;
+
+        const extension = name.trim().split(".").pop().toLowerCase();
+
+        const languages = {
+            c:"c", h:"c", cpp:"cpp", cc:"cpp", cxx:"cpp",
+            hpp:"cpp", java:"java", py:"python", js:"javascript",
+            jsx:"javascript", ts:"typescript", tsx:"typescript",
+            html:"html", css:"css", json:"json", txt:"plaintext"
+        };
+
+        try
+        {
+            const response = await fetch(
+                "http://localhost:5000/api/files",
+                {
+                    method:"POST",
+                    headers:{
+                        ...getHeaders(),
+                        "Content-Type":"application/json"
+                    },
+                    body:JSON.stringify({
+                        projectId,
+                        name:name.trim(),
+                        language:languages[extension] || "plaintext"
+                    })
+                }
+            );
+
+            const data = await response.json();
+
+            if(!response.ok)
+            {
+                setMessage(data.message || "Unable to create file");
+                return;
+            }
+
+            setFiles((previousFiles) => [...previousFiles,data.file]);
+            setSelectedFile(data.file);
+            setContent(data.file.content || "");
+            setDirty(false);
+            setMessage("File created successfully");
+            clearExecution();
+        }
+        catch(error)
+        {
+            setMessage("Unable to connect to server");
+        }
+    };
+
+    const clearExecution = () => {
+        setOutput("");
+        setExecutionError("");
+        setExitCode(null);
+    };
+
+    const openFile = (file) => {
+        if(dirty)
+        {
+            if(!window.confirm("Discard unsaved changes and open another file?"))
+                return;
+        }
+
+        setSelectedFile(file);
+        setContent(file.content || "");
+        setDirty(false);
+        setMessage("");
+        clearExecution();
+    };
+
+    const saveFile = useCallback(async () => {
+        if(!selectedFile || !dirty || saving)
+            return;
+
+        setSaving(true);
+        setMessage("Saving...");
+
+        try
+        {
+            const response = await fetch(
+                `http://localhost:5000/api/files/${selectedFile._id}`,
+                {
+                    method:"PUT",
+                    headers:{
+                        ...getHeaders(),
+                        "Content-Type":"application/json"
+                    },
+                    body:JSON.stringify({ content })
+                }
+            );
+
+            const data = await response.json();
+
+            if(!response.ok)
+            {
+                setMessage(data.message || "Unable to save file");
+                return;
+            }
+
+            setFiles((previousFiles) =>
+                previousFiles.map((file) =>
+                    file._id === selectedFile._id ? data.file : file
+                )
+            );
+
+            setSelectedFile(data.file);
+            setDirty(false);
+            setMessage("All changes saved");
+        }
+        catch(error)
+        {
+            setMessage("Unable to connect to server");
+        }
+        finally
+        {
+            setSaving(false);
+        }
+    },[selectedFile,content,dirty,saving]);
+
+    useEffect(() => {
+        if(!dirty || !selectedFile)
+            return;
+
+        const timeout = setTimeout(() => {
+            saveFile();
+        },5000);
+
+        return () => clearTimeout(timeout);
+    },[content,dirty,selectedFile,saveFile]);
+
+    const renameFile = async () => {
+        if(!selectedFile)
+            return;
+
+        const name = prompt("Enter new file name",selectedFile.name);
+
+        if(!name || !name.trim() || name.trim() === selectedFile.name)
+            return;
+
+        try
+        {
+            const response = await fetch(
+                `http://localhost:5000/api/files/${selectedFile._id}/rename`,
+                {
+                    method:"PATCH",
+                    headers:{
+                        ...getHeaders(),
+                        "Content-Type":"application/json"
+                    },
+                    body:JSON.stringify({ name:name.trim() })
+                }
+            );
+
+            const data = await response.json();
+
+            if(!response.ok)
+            {
+                setMessage(data.message || "Unable to rename file");
+                return;
+            }
+
+            setFiles((previousFiles) =>
+                previousFiles.map((file) =>
+                    file._id === selectedFile._id ? data.file : file
+                )
+            );
+
+            setSelectedFile(data.file);
+            setMessage("File renamed successfully");
+        }
+        catch(error)
+        {
+            setMessage("Unable to connect to server");
+        }
+    };
+
+    const deleteFile = async () => {
+        if(!selectedFile)
+            return;
+
+        if(dirty)
+        {
+            setMessage("Save or discard your unsaved changes before deleting this file.");
+            return;
+        }
+
+        if(!window.confirm(`Delete ${selectedFile.name}? This cannot be undone.`))
+            return;
+
+        try
+        {
+            const response = await fetch(
+                `http://localhost:5000/api/files/${selectedFile._id}`,
+                {
+                    method:"DELETE",
+                    headers:getHeaders()
+                }
+            );
+
+            const data = await response.json();
+
+            if(!response.ok)
+            {
+                setMessage(data.message || "Unable to delete file");
+                return;
+            }
+
+            setFiles((previousFiles) =>
+                previousFiles.filter((file) => file._id !== selectedFile._id)
+            );
+
+            setSelectedFile(null);
+            setContent("");
+            setDirty(false);
+            setMessage("File deleted successfully");
+            clearExecution();
+        }
+        catch(error)
+        {
+            setMessage("Unable to connect to server");
+        }
+    };
+
+    const runCode = async () => {
+        if(!selectedFile)
+            return;
+
+        if(selectedFile.language !== "cpp")
+        {
+            setExecutionError(
+                "Only C++ files are supported by the execution service currently."
+            );
+            setOutput("");
+            setExitCode(null);
+            return;
+        }
+
+        setRunning(true);
+        setOutput("");
+        setExecutionError("");
+        setExitCode(null);
+        setMessage("Running code...");
+
+        try
+        {
+            const response = await fetch(
+                "http://localhost:5000/api/execute",
+                {
+                    method:"POST",
+                    headers:{
+                        ...getHeaders(),
+                        "Content-Type":"application/json"
+                    },
+                    body:JSON.stringify({
+                        code:content,
+                        language:"cpp",
+                        input
+                    })
+                }
+            );
+
+            const data = await response.json();
+
+            if(!response.ok)
+            {
+                setExecutionError(
+                    data.message || "Code execution failed"
+                );
+                setMessage("Execution failed");
+                return;
+            }
+
+            setOutput(data.output || "");
+            setExecutionError(data.error || "");
+            setExitCode(data.exitCode ?? null);
+            setMessage(
+                data.exitCode === 0
+                    ? "Execution completed"
+                    : "Execution finished with errors"
+            );
+        }
+        catch(error)
+        {
+            setExecutionError(
+                "Unable to reach the backend. Check that the backend and execution service are running."
+            );
+            setMessage("Execution failed");
+        }
+        finally
+        {
+            setRunning(false);
+        }
+    };
+
+    const getEditorLanguage = (language) => {
+        const languages = {
+            cpp:"cpp", c:"c", java:"java", python:"python",
+            javascript:"javascript", typescript:"typescript",
+            html:"html", css:"css", json:"json", plaintext:"plaintext"
+        };
+
+        return languages[language] || "plaintext";
+    };
+
+    return (
+        <div className="dashboard">
+            <header className="dashboard-header">
+                <Link to="/dashboard" className="logo">CodeWeave</Link>
+
+                <button
+                    onClick={() => {
+                        localStorage.removeItem("token");
+                        window.location.href = "/login";
+                    }}
+                >
+                    Logout
+                </button>
+            </header>
+
+            <main className="dashboard-content">
+                <Link to="/dashboard">â† Back to Dashboard</Link>
+
+                <h1>Code Editor</h1>
+                <p>Project ID: {projectId}</p>
+
+                <div className="dashboard-actions">
+                    <button onClick={createFile}>Create File</button>
+
+                    <button
+                        onClick={saveFile}
+                        disabled={!selectedFile || !dirty || saving}
+                    >
+                        {saving ? "Saving..." : "Save File"}
+                    </button>
+
+                    <button
+                        onClick={renameFile}
+                        disabled={!selectedFile}
+                    >
+                        Rename File
+                    </button>
+
+                    <button
+                        onClick={deleteFile}
+                        disabled={!selectedFile}
+                    >
+                        Delete File
+                    </button>
+
+                    <button
+                        onClick={runCode}
+                        disabled={!selectedFile || running}
+                    >
+                        {running ? "Running..." : "â–¶ Run Code"}
+                    </button>
+                </div>
+
+                <p aria-live="polite">Live collaboration: {collaborationStatus}</p>
+                {message && <p>{message}</p>}
+
+                {loading ? (
+                    <p>Loading files...</p>
+                ) : (
+                    <div
+                        style={{
+                            display:"grid",
+                            gridTemplateColumns:"220px minmax(0,1fr)",
+                            gap:"16px",
+                            marginTop:"20px",
+                            minHeight:"450px"
+                        }}
+                    >
+                        <aside
+                            style={{
+                                background:"#151821",
+                                border:"1px solid #343947",
+                                borderRadius:"8px",
+                                padding:"12px"
+                            }}
+                        >
+                            <h3>Files</h3>
+
+                            {files.length === 0 ? (
+                                <p>No files yet.</p>
+                            ) : files.map((file) => (
+                                <button
+                                    key={file._id}
+                                    onClick={() => openFile(file)}
+                                    style={{
+                                        display:"block",
+                                        width:"100%",
+                                        textAlign:"left",
+                                        marginTop:"8px",
+                                        padding:"10px",
+                                        borderRadius:"5px",
+                                        border:"1px solid #343947",
+                                        background:selectedFile?._id === file._id
+                                            ? "#343947" : "#1c202b",
+                                        color:"#ffffff"
+                                    }}
+                                >
+                                    {file.name}
+                                </button>
+                            ))}
+                        </aside>
+
+                        <section
+                            style={{
+                                minWidth:0,
+                                border:"1px solid #343947",
+                                borderRadius:"8px",
+                                overflow:"hidden"
+                            }}
+                        >
+                            {selectedFile ? (
+                                <>
+                                    <div
+                                        style={{
+                                            display:"flex",
+                                            justifyContent:"space-between",
+                                            alignItems:"center",
+                                            padding:"12px",
+                                            background:"#151821",
+                                            color:"#ffffff"
+                                        }}
+                                    >
+                                        <span>{selectedFile.name}</span>
+                                        <span>
+                                            {saving ? "Saving..." : dirty
+                                                ? "Unsaved changes"
+                                                : selectedFile.language}
+                                        </span>
+                                    </div>
+
+                                    <Editor
+                                        height="450px"
+                                        language={getEditorLanguage(selectedFile.language)}
+                                        value={content}
+                                        onChange={(value) => {
+                                            const nextContent = value ?? "";
+                                            setContent(nextContent);
+                                            setDirty(true);
+                                            setMessage("Unsaved changes");
+                                            clearExecution();
+                                            if(!applyingRemoteRef.current && socketRef.current?.connected) {
+                                                if(changeTimerRef.current) window.clearTimeout(changeTimerRef.current);
+                                                changeTimerRef.current = window.setTimeout(() => {
+                                                    socketRef.current?.emit("file:change", {
+                                                        fileId:activeFileId,
+                                                        content:nextContent
+                                                    }, (result) => {
+                                                        if(result?.error) setCollaborationStatus(result.error);
+                                                    });
+                                                }, 120);
+                                            }
+                                        }}
+                                        theme="vs-dark"
+                                        options={{
+                                            minimap:{ enabled:false },
+                                            fontSize:14,
+                                            automaticLayout:true,
+                                            scrollBeyondLastLine:false
+                                        }}
+                                    />
+
+                                    <div
+                                        style={{
+                                            padding:"14px",
+                                            background:"#151821",
+                                            borderTop:"1px solid #343947",
+                                            color:"#ffffff"
+                                        }}
+                                    >
+                                        <h3 style={{ marginTop:0 }}>Program Input (stdin)</h3>
+
+                                        <textarea
+                                            value={input}
+                                            onChange={(event) => setInput(event.target.value)}
+                                            placeholder={"Enter input for your program here...\nExample:\n5"}
+                                            rows={4}
+                                            style={{
+                                                boxSizing:"border-box",
+                                                width:"100%",
+                                                padding:"10px",
+                                                resize:"vertical",
+                                                background:"#0d1017",
+                                                color:"#ffffff",
+                                                border:"1px solid #343947",
+                                                borderRadius:"5px",
+                                                fontFamily:"monospace"
+                                            }}
+                                        />
+
+                                        <div
+                                            style={{
+                                                display:"flex",
+                                                alignItems:"center",
+                                                justifyContent:"space-between",
+                                                flexWrap:"wrap",
+                                                gap:"10px",
+                                                marginTop:"12px"
+                                            }}
+                                        >
+                                            <h3 style={{ margin:0 }}>Output</h3>
+
+                                            <button
+                                                onClick={runCode}
+                                                disabled={running}
+                                            >
+                                                {running ? "Running..." : "â–¶ Run Code"}
+                                            </button>
+                                        </div>
+
+                                        {exitCode !== null && (
+                                            <p>
+                                                Exit code: {exitCode}
+                                            </p>
+                                        )}
+
+                                        <pre
+                                            style={{
+                                                whiteSpace:"pre-wrap",
+                                                overflowWrap:"anywhere",
+                                                minHeight:"70px",
+                                                maxHeight:"300px",
+                                                overflowY:"auto",
+                                                padding:"12px",
+                                                background:"#0d1017",
+                                                border:"1px solid #343947",
+                                                borderRadius:"5px",
+                                                color:"#d6f5d6"
+                                            }}
+                                        >
+                                            {output || (running
+                                                ? "Executing your program..."
+                                                : "Program output will appear here.")}
+                                        </pre>
+
+                                        {executionError && (
+                                            <>
+                                                <h4 style={{ color:"#ff8b8b" }}>
+                                                    Errors / Diagnostics
+                                                </h4>
+
+                                                <pre
+                                                    style={{
+                                                        whiteSpace:"pre-wrap",
+                                                        overflowWrap:"anywhere",
+                                                        maxHeight:"250px",
+                                                        overflowY:"auto",
+                                                        padding:"12px",
+                                                        background:"#200f14",
+                                                        border:"1px solid #71343e",
+                                                        borderRadius:"5px",
+                                                        color:"#ffb4b4"
+                                                    }}
+                                                >
+                                                    {executionError}
+                                                </pre>
+                                            </>
+                                        )}
+                                    </div>
+                                </>
+                            ) : (
+                                <div style={{ padding:"24px" }}>
+                                    Select a file to start editing.
+                                </div>
+                            )}
+                        </section>
+                    </div>
+                )}
+            </main>
+        </div>
+    );
+}
+
+export default Project;
+
+========== client\src\App.jsx ==========
+
+import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import Home from "./pages/Home";
+import Login from "./pages/Login";
+import Register from "./pages/Register";
+import Dashboard from "./pages/Dashboard";
+import Room from "./pages/Room";
+import Project from "./pages/Project";
+
+function App()
+{
+    return (
+        <BrowserRouter>
+            <Routes>
+                <Route path="/" element={<Home />} />
+                <Route path="/login" element={<Login />} />
+                <Route path="/register" element={<Register />} />
+                <Route path="/dashboard" element={<Dashboard />} />
+                <Route path="/rooms/:roomId" element={<Room />} />
+                <Route path="/projects/:projectId" element={<Project />} />
+                <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+        </BrowserRouter>
+    );
+}
+
+export default App;
+
+========== client\src\services\authService.js ==========
+const API_URL = "http://localhost:5000/api";
+
+export const registerUser = async (userData) => {
+    const response = await fetch(`${API_URL}/auth/register`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify(userData)
+    });
+
+    return response.json();
+};
+
+export const loginUser = async (userData) => {
+    const response = await fetch(`${API_URL}/auth/login`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify(userData)
+    });
+
+    return response.json();
+};
+
+========== execution-service\server.js ==========
+
+const express = require("express");
+const { execFile } = require("child_process");
+const fs = require("fs/promises");
+const os = require("os");
+const path = require("path");
+
+const app = express();
+const PORT = process.env.EXECUTION_PORT || 5001;
+
+app.use(express.json({ limit:"64kb" }));
+
+app.get("/",(req,res) =>
+{
+    res.json({
+        message:"CodeWeave execution service is running"
+    });
+});
+
+app.post("/execute",async (req,res) =>
+{
+    const { code, language, input = "" } = req.body;
+
+    if(language !== "cpp")
+    {
+        return res.status(400).json({
+            message:"Only C++ execution is supported currently"
+        });
+    }
+
+    if(typeof code !== "string" || code.length === 0)
+    {
+        return res.status(400).json({
+            message:"Code is required"
+        });
+    }
+
+    if(typeof input !== "string" || input.length > 10000)
+    {
+        return res.status(400).json({
+            message:"Input must be text no longer than 10000 characters"
+        });
+    }
+
+    let hostDir;
+
+    try
+    {
+        hostDir = await fs.mkdtemp(
+            path.join(os.tmpdir(),"codeweave-")
+        );
+
+        await fs.writeFile(
+            path.join(hostDir,"main.cpp"),
+            code,
+            "utf8"
+        );
+
+        const dockerArgs = [
+            "run",
+            "--rm",
+            "-i",
+            "--network=none",
+            "--memory=128m",
+            "--cpus=0.5",
+            "--pids-limit=64",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--user=65534:65534",
+            "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=32m,mode=1777",
+            "--mount",
+            `type=bind,src=${hostDir},dst=/workspace,readonly`,
+            "gcc:14",
+            "sh",
+            "-c",
+            "g++ -std=c++17 -O2 -pipe /workspace/main.cpp -o /tmp/program && /tmp/program"
+        ];
+
+        const result = await new Promise((resolve) =>
+        {
+            const child = execFile(
+                "docker",
+                dockerArgs,
+                {
+                    timeout:10000,
+                    maxBuffer:1024*1024,
+                    windowsHide:true
+                },
+                (error,stdout,stderr) =>
+                {
+                    resolve({
+                        error,
+                        stdout,
+                        stderr
+                    });
+                }
+            );
+
+            child.stdin.on("error",() => {});
+            child.stdin.end(input);
+        });
+
+        if(result.error?.killed || result.error?.code === "ETIMEDOUT")
+        {
+            return res.status(408).json({
+                output:result.stdout || "",
+                error:"Execution timed out",
+                exitCode:124
+            });
+        }
+
+        if(result.error)
+        {
+            return res.json({
+                output:result.stdout || "",
+                error:result.stderr || result.error.message,
+                exitCode:typeof result.error.code === "number"
+                    ? result.error.code
+                    : 1
+            });
+        }
+
+        return res.json({
+            output:result.stdout,
+            error:result.stderr,
+            exitCode:0
+        });
+    }
+    catch(error)
+    {
+        console.error("Execution service error:",error);
+
+        return res.status(500).json({
+            message:"Execution service failed"
+        });
+    }
+    finally
+    {
+        if(hostDir)
+        {
+            await fs.rm(hostDir,{
+                recursive:true,
+                force:true
+            }).catch(() => {});
+        }
+    }
+});
+
+app.listen(PORT,"127.0.0.1",() =>
+{
+    console.log(`Execution service running on port ${PORT}`);
+});
+
+========== package.json ==========
+{
+  "name": "collab-code-editor",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "start": "node server/server.js",
+    "dev": "nodemon server/server.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "bcrypt": "^6.0.0",
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.6",
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1",
+    "jsonwebtoken": "^9.0.3",
+    "mongoose": "^9.9.4",
+    "socket.io": "^4.8.4"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.14"
+  }
+}
+
+========== client\package.json ==========
+{
+  "name": "client",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "lint": "eslint .",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@monaco-editor/react": "^4.7.0",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8",
+    "react-router-dom": "^7.18.4",
+    "socket.io": "^4.8.4",
+    "socket.io-client": "^4.8.4"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.7",
+    "@vitejs/plugin-react": "^6.1.1",
+    "eslint": "^10.10.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-refresh": "^0.5.6",
+    "globals": "^17.12.0",
+    "vite": "^8.3.0"
+  }
+}
+
+========== execution-service\package.json ==========
+{
+  "name": "execution-service",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "express": "^5.3.0"
+  }
+}

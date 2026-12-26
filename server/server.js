@@ -1,5 +1,6 @@
 
 const express = require("express");
+const http = require("http");
 const cors = require("cors");
 const fetch = global.fetch;
 require("dotenv").config();
@@ -10,8 +11,11 @@ const roomRoutes = require("./routes/roomRoutes");
 const projectRoutes = require("./routes/projectRoutes");
 const fileRoutes = require("./routes/fileRoutes");
 const authMiddleware = require("./middleware/authMiddleware");
+const attachCollaborationSockets = require("./sockets/collaborationSocket");
 
 const app = express();
+const httpServer = http.createServer(app);
+attachCollaborationSockets(httpServer);
 
 app.use(cors());
 app.use(express.json({ limit:"64kb" }));
@@ -32,10 +36,17 @@ app.post("/api/execute",authMiddleware,async (req,res) =>
 {
     const { code, language, input = "" } = req.body;
 
-    if(language !== "cpp")
+    const supportedLanguages = [
+    "c",
+    "cpp",
+    "java",
+    "python",
+    "javascript"];
+
+    if(!supportedLanguages.includes(language))
     {
         return res.status(400).json({
-            message:"Only C++ execution is supported currently"
+            message:"Unsupported programming language"
         });
     }
 
@@ -108,7 +119,7 @@ const PORT = process.env.PORT || 5000;
 
 connectDB();
 
-app.listen(PORT,() =>
+httpServer.listen(PORT,() =>
 {
     console.log(`Server running on port ${PORT}`);
 });

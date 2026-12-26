@@ -31,11 +31,11 @@ function Dashboard()
                 const data = await response.json();
 
                 if(response.ok)
-                    setRooms(data.rooms);
+                setRooms(data.rooms);
                 else
-                    setMessage(data.message);
+                setMessage(data.message);
             }
-            catch(error)
+            catch
             {
                 setMessage("Unable to connect to server");
             }
@@ -85,7 +85,7 @@ function Dashboard()
             else
                 setMessage(data.message);
         }
-        catch(error)
+        catch
         {
             setMessage("Unable to connect to server");
         }
@@ -95,7 +95,7 @@ function Dashboard()
         const roomId = prompt("Enter room ID");
 
         if(!roomId || !roomId.trim())
-            return;
+        return;
 
         try
         {
@@ -130,7 +130,7 @@ function Dashboard()
             else
                 setMessage(data.message);
         }
-        catch(error)
+        catch
         {
             setMessage("Unable to connect to server");
         }

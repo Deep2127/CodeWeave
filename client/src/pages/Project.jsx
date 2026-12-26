@@ -1,5 +1,6 @@
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
+import { io } from "socket.io-client";
 import Editor from "@monaco-editor/react";
 import { Link, useParams } from "react-router-dom";
 
@@ -20,12 +21,27 @@ function Project()
     const [executionError,setExecutionError] = useState("");
     const [running,setRunning] = useState(false);
     const [exitCode,setExitCode] = useState(null);
+    const [collaborationStatus,setCollaborationStatus] = useState("Connecting...");
+
+    const socketRef = useRef(null);
+    const changeTimerRef = useRef(null);
+    const applyingRemoteRef = useRef(false);
+
+    const activeFileId = selectedFile?._id;
 
     const getHeaders = () => ({
         Authorization:`Bearer ${localStorage.getItem("token")}`
     });
 
+    const clearExecution = () => {
+        setOutput("");
+        setExecutionError("");
+        setExitCode(null);
+    };
+
     useEffect(() => {
+        let cancelled = false;
+
         const fetchFiles = async () => {
             try
             {
@@ -46,24 +62,138 @@ function Project()
 
                 if(!response.ok)
                 {
-                    setMessage(data.message || "Unable to load files");
+                    if(!cancelled)
+                        setMessage(data.message || "Unable to load files");
+
                     return;
                 }
 
-                setFiles(data.files);
+                if(!cancelled)
+                    setFiles(data.files || []);
             }
-            catch(error)
+            catch
             {
-                setMessage("Unable to connect to server");
+                if(!cancelled)
+                    setMessage("Unable to connect to server");
             }
             finally
             {
-                setLoading(false);
+                if(!cancelled)
+                    setLoading(false);
             }
         };
 
         fetchFiles();
+
+        return () => {
+            cancelled = true;
+        };
     },[projectId]);
+
+    useEffect(() => {
+        if(!activeFileId)
+            return;
+
+        const token = localStorage.getItem("token");
+
+        if(!token)
+            return;
+
+        const fileId = activeFileId;
+
+        const socket = io("http://localhost:5000", {
+            auth:{ token }
+        });
+
+        socketRef.current = socket;
+
+        socket.on("connect", () => {
+            setCollaborationStatus("Connected");
+
+            socket.emit("file:join", fileId, (result) => {
+                if(result?.error)
+                {
+                    setCollaborationStatus(result.error);
+                    return;
+                }
+
+                if(typeof result?.content === "string")
+                {
+                    applyingRemoteRef.current = true;
+
+                    setContent(result.content);
+                    setDirty(false);
+
+                    setFiles((previousFiles) =>
+                        previousFiles.map((file) =>
+                            file._id === fileId
+                                ? { ...file, content:result.content }
+                                : file
+                        )
+                    );
+
+                    setSelectedFile((previousFile) =>
+                        previousFile?._id === fileId
+                            ? { ...previousFile, content:result.content }
+                            : previousFile
+                    );
+
+                    window.setTimeout(() => {
+                        applyingRemoteRef.current = false;
+                    },0);
+                }
+            });
+        });
+
+        socket.on("connect_error", () => {
+            setCollaborationStatus("Live collaboration unavailable");
+        });
+
+        socket.on("disconnect", () => {
+            setCollaborationStatus("Disconnected");
+        });
+
+        socket.on("file:changed", (change) => {
+            if(change.fileId !== fileId)
+                return;
+
+            applyingRemoteRef.current = true;
+
+            setContent(change.content);
+            setDirty(false);
+
+            setFiles((previousFiles) =>
+                previousFiles.map((file) =>
+                    file._id === fileId
+                        ? { ...file, content:change.content }
+                        : file
+                )
+            );
+
+            setSelectedFile((previousFile) =>
+                previousFile?._id === fileId
+                    ? { ...previousFile, content:change.content }
+                    : previousFile
+            );
+
+            window.setTimeout(() => {
+                applyingRemoteRef.current = false;
+            },0);
+        });
+
+        return () => {
+            if(changeTimerRef.current)
+            {
+                window.clearTimeout(changeTimerRef.current);
+                changeTimerRef.current = null;
+            }
+
+            socket.disconnect();
+
+            if(socketRef.current === socket)
+                socketRef.current = null;
+        };
+    },[activeFileId]);
 
     const createFile = async () => {
         const name = prompt("Enter file name, including extension");
@@ -74,10 +204,22 @@ function Project()
         const extension = name.trim().split(".").pop().toLowerCase();
 
         const languages = {
-            c:"c", h:"c", cpp:"cpp", cc:"cpp", cxx:"cpp",
-            hpp:"cpp", java:"java", py:"python", js:"javascript",
-            jsx:"javascript", ts:"typescript", tsx:"typescript",
-            html:"html", css:"css", json:"json", txt:"plaintext"
+            c:"c",
+            h:"c",
+            cpp:"cpp",
+            cc:"cpp",
+            cxx:"cpp",
+            hpp:"cpp",
+            java:"java",
+            py:"python",
+            js:"javascript",
+            jsx:"javascript",
+            ts:"typescript",
+            tsx:"typescript",
+            html:"html",
+            css:"css",
+            json:"json",
+            txt:"plaintext"
         };
 
         try
@@ -106,23 +248,21 @@ function Project()
                 return;
             }
 
-            setFiles((previousFiles) => [...previousFiles,data.file]);
+            setFiles((previousFiles) => [
+                ...previousFiles,
+                data.file
+            ]);
+
             setSelectedFile(data.file);
             setContent(data.file.content || "");
             setDirty(false);
             setMessage("File created successfully");
             clearExecution();
         }
-        catch(error)
+        catch
         {
             setMessage("Unable to connect to server");
         }
-    };
-
-    const clearExecution = () => {
-        setOutput("");
-        setExecutionError("");
-        setExitCode(null);
     };
 
     const openFile = (file) => {
@@ -178,7 +318,7 @@ function Project()
             setDirty(false);
             setMessage("All changes saved");
         }
-        catch(error)
+        catch
         {
             setMessage("Unable to connect to server");
         }
@@ -239,7 +379,7 @@ function Project()
             setSelectedFile(data.file);
             setMessage("File renamed successfully");
         }
-        catch(error)
+        catch
         {
             setMessage("Unable to connect to server");
         }
@@ -286,7 +426,7 @@ function Project()
             setMessage("File deleted successfully");
             clearExecution();
         }
-        catch(error)
+        catch
         {
             setMessage("Unable to connect to server");
         }
@@ -296,11 +436,17 @@ function Project()
         if(!selectedFile)
             return;
 
-        if(selectedFile.language !== "cpp")
+        const supportedLanguages = [
+            "c",
+            "cpp",
+            "java",
+            "python",
+            "javascript"
+        ];
+
+        if(!supportedLanguages.includes(selectedFile.language))
         {
-            setExecutionError(
-                "Only C++ files are supported by the execution service currently."
-            );
+            setExecutionError("Execution is not supported for this file type.");
             setOutput("");
             setExitCode(null);
             return;
@@ -324,7 +470,7 @@ function Project()
                     },
                     body:JSON.stringify({
                         code:content,
-                        language:"cpp",
+                        language:selectedFile.language,
                         input
                     })
                 }
@@ -334,9 +480,7 @@ function Project()
 
             if(!response.ok)
             {
-                setExecutionError(
-                    data.message || "Code execution failed"
-                );
+                setExecutionError(data.message || "Code execution failed");
                 setMessage("Execution failed");
                 return;
             }
@@ -344,13 +488,14 @@ function Project()
             setOutput(data.output || "");
             setExecutionError(data.error || "");
             setExitCode(data.exitCode ?? null);
+
             setMessage(
                 data.exitCode === 0
                     ? "Execution completed"
                     : "Execution finished with errors"
             );
         }
-        catch(error)
+        catch
         {
             setExecutionError(
                 "Unable to reach the backend. Check that the backend and execution service are running."
@@ -365,13 +510,26 @@ function Project()
 
     const getEditorLanguage = (language) => {
         const languages = {
-            cpp:"cpp", c:"c", java:"java", python:"python",
-            javascript:"javascript", typescript:"typescript",
-            html:"html", css:"css", json:"json", plaintext:"plaintext"
+            cpp:"cpp",
+            c:"c",
+            java:"java",
+            python:"python",
+            javascript:"javascript",
+            typescript:"typescript",
+            html:"html",
+            css:"css",
+            json:"json",
+            plaintext:"plaintext"
         };
 
         return languages[language] || "plaintext";
     };
+
+    const displayedCollaborationStatus = !activeFileId
+        ? "Select a file to collaborate"
+        : !localStorage.getItem("token")
+            ? "Please log in to collaborate"
+            : collaborationStatus;
 
     return (
         <div className="dashboard">
@@ -388,14 +546,25 @@ function Project()
                 </button>
             </header>
 
-            <main className="dashboard-content">
-                <Link to="/dashboard">← Back to Dashboard</Link>
+            <main className="dashboard-content ide-page">
+                <div className="ide-page-heading">
+                    <div>
+                        <Link to="/dashboard" className="ide-back-link">
+                            ← Back to Dashboard
+                        </Link>
 
-                <h1>Code Editor</h1>
-                <p>Project ID: {projectId}</p>
+                        <h1>Code Editor</h1>
 
-                <div className="dashboard-actions">
-                    <button onClick={createFile}>Create File</button>
+                        <p className="ide-project-id">
+                            Project ID: {projectId}
+                        </p>
+                    </div>
+                </div>
+
+                <div className="dashboard-actions ide-toolbar">
+                    <button onClick={createFile} className="ide-primary-button">
+                        + Create File
+                    </button>
 
                     <button
                         onClick={saveFile}
@@ -404,224 +573,203 @@ function Project()
                         {saving ? "Saving..." : "Save File"}
                     </button>
 
-                    <button
-                        onClick={renameFile}
-                        disabled={!selectedFile}
-                    >
+                    <button onClick={renameFile} disabled={!selectedFile}>
                         Rename File
                     </button>
 
-                    <button
-                        onClick={deleteFile}
-                        disabled={!selectedFile}
-                    >
+                    <button onClick={deleteFile} disabled={!selectedFile}>
                         Delete File
                     </button>
 
                     <button
                         onClick={runCode}
                         disabled={!selectedFile || running}
+                        className="ide-run-button"
                     >
                         {running ? "Running..." : "▶ Run Code"}
                     </button>
                 </div>
 
-                {message && <p>{message}</p>}
+                <div className="ide-status-bar">
+                    <div className="ide-collaboration">
+                        <span className={`ide-status-dot ${
+                            collaborationStatus === "Connected" ? "connected" : ""
+                        }`}></span>
+
+                        Live collaboration: {displayedCollaborationStatus}
+                    </div>
+
+                    {message && (
+                        <span className="ide-message" aria-live="polite">
+                            {message}
+                        </span>
+                    )}
+                </div>
 
                 {loading ? (
-                    <p>Loading files...</p>
+                    <div className="ide-loading">
+                        Loading files...
+                    </div>
                 ) : (
-                    <div
-                        style={{
-                            display:"grid",
-                            gridTemplateColumns:"220px minmax(0,1fr)",
-                            gap:"16px",
-                            marginTop:"20px",
-                            minHeight:"450px"
-                        }}
-                    >
-                        <aside
-                            style={{
-                                background:"#151821",
-                                border:"1px solid #343947",
-                                borderRadius:"8px",
-                                padding:"12px"
-                            }}
-                        >
-                            <h3>Files</h3>
+                    <div className="ide-layout">
+                        <aside className="ide-sidebar">
+                            <div className="ide-sidebar-heading">
+                                <h3>Explorer</h3>
+                                <span>{files.length} files</span>
+                            </div>
 
                             {files.length === 0 ? (
-                                <p>No files yet.</p>
+                                <p className="ide-empty">No files yet.</p>
                             ) : files.map((file) => (
                                 <button
                                     key={file._id}
                                     onClick={() => openFile(file)}
-                                    style={{
-                                        display:"block",
-                                        width:"100%",
-                                        textAlign:"left",
-                                        marginTop:"8px",
-                                        padding:"10px",
-                                        borderRadius:"5px",
-                                        border:"1px solid #343947",
-                                        background:selectedFile?._id === file._id
-                                            ? "#343947" : "#1c202b",
-                                        color:"#ffffff"
-                                    }}
+                                    className={`ide-file ${
+                                        selectedFile?._id === file._id ? "active" : ""
+                                    }`}
                                 >
+                                    <span className="ide-file-icon">
+                                        {{
+                                            c:"C",
+                                            h:"C",
+                                            cpp:"C++",
+                                            cc:"C++",
+                                            cxx:"C++",
+                                            hpp:"C++",
+                                            java:"JAVA",
+                                            py:"PY",
+                                            js:"JS"
+                                        }[file.name.split(".").pop().toLowerCase()] || "FILE"}
+                                    </span>
+
                                     {file.name}
                                 </button>
                             ))}
                         </aside>
 
-                        <section
-                            style={{
-                                minWidth:0,
-                                border:"1px solid #343947",
-                                borderRadius:"8px",
-                                overflow:"hidden"
-                            }}
-                        >
+                        <section className="ide-main">
                             {selectedFile ? (
                                 <>
-                                    <div
-                                        style={{
-                                            display:"flex",
-                                            justifyContent:"space-between",
-                                            alignItems:"center",
-                                            padding:"12px",
-                                            background:"#151821",
-                                            color:"#ffffff"
-                                        }}
-                                    >
-                                        <span>{selectedFile.name}</span>
-                                        <span>
-                                            {saving ? "Saving..." : dirty
-                                                ? "Unsaved changes"
-                                                : selectedFile.language}
+                                    <div className="ide-editor-header">
+                                        <div>
+                                            <span className="ide-file-indicator"></span>
+                                            <span>{selectedFile.name}</span>
+                                        </div>
+
+                                        <span className="ide-language">
+                                            {saving
+                                                ? "Saving..."
+                                                : dirty
+                                                    ? "Unsaved changes"
+                                                    : selectedFile.language}
                                         </span>
                                     </div>
 
-                                    <Editor
-                                        height="450px"
-                                        language={getEditorLanguage(selectedFile.language)}
-                                        value={content}
-                                        onChange={(value) => {
-                                            setContent(value ?? "");
-                                            setDirty(true);
-                                            setMessage("Unsaved changes");
-                                            clearExecution();
-                                        }}
-                                        theme="vs-dark"
-                                        options={{
-                                            minimap:{ enabled:false },
-                                            fontSize:14,
-                                            automaticLayout:true,
-                                            scrollBeyondLastLine:false
-                                        }}
-                                    />
+                                    <div className="ide-editor">
+                                        <Editor
+                                            height="52vh"
+                                            language={getEditorLanguage(selectedFile.language)}
+                                            value={content}
+                                            onChange={(value) => {
+                                                const nextContent = value ?? "";
 
-                                    <div
-                                        style={{
-                                            padding:"14px",
-                                            background:"#151821",
-                                            borderTop:"1px solid #343947",
-                                            color:"#ffffff"
-                                        }}
-                                    >
-                                        <h3 style={{ marginTop:0 }}>Program Input (stdin)</h3>
+                                                setContent(nextContent);
+                                                setDirty(true);
+                                                setMessage("Unsaved changes");
+                                                clearExecution();
+
+                                                if(
+                                                    !applyingRemoteRef.current &&
+                                                    socketRef.current?.connected
+                                                )
+                                                {
+                                                    if(changeTimerRef.current)
+                                                    {
+                                                        window.clearTimeout(changeTimerRef.current);
+                                                    }
+
+                                                    changeTimerRef.current = window.setTimeout(() => {
+                                                        socketRef.current?.emit(
+                                                            "file:change",
+                                                            {
+                                                                fileId:activeFileId,
+                                                                content:nextContent
+                                                            },
+                                                            (result) => {
+                                                                if(result?.error)
+                                                                    setCollaborationStatus(result.error);
+                                                            }
+                                                        );
+                                                    },120);
+                                                }
+                                            }}
+                                            theme="vs-dark"
+                                            options={{
+                                                minimap:{ enabled:false },
+                                                fontSize:14,
+                                                automaticLayout:true,
+                                                scrollBeyondLastLine:false,
+                                                padding:{ top:14 },
+                                                lineNumbers:"on",
+                                                renderLineHighlight:"all",
+                                                fontFamily:"'JetBrains Mono', monospace"
+                                            }}
+                                        />
+                                    </div>
+
+                                    <div className="ide-console">
+                                        <div className="ide-console-heading">
+                                            <h3>
+                                                Program Input <span>(stdin)</span>
+                                            </h3>
+                                        </div>
 
                                         <textarea
                                             value={input}
                                             onChange={(event) => setInput(event.target.value)}
                                             placeholder={"Enter input for your program here...\nExample:\n5"}
-                                            rows={4}
-                                            style={{
-                                                boxSizing:"border-box",
-                                                width:"100%",
-                                                padding:"10px",
-                                                resize:"vertical",
-                                                background:"#0d1017",
-                                                color:"#ffffff",
-                                                border:"1px solid #343947",
-                                                borderRadius:"5px",
-                                                fontFamily:"monospace"
-                                            }}
+                                            rows={3}
+                                            className="ide-input"
                                         />
 
-                                        <div
-                                            style={{
-                                                display:"flex",
-                                                alignItems:"center",
-                                                justifyContent:"space-between",
-                                                flexWrap:"wrap",
-                                                gap:"10px",
-                                                marginTop:"12px"
-                                            }}
-                                        >
-                                            <h3 style={{ margin:0 }}>Output</h3>
+                                        <div className="ide-output-heading">
+                                            <h3>Terminal Output</h3>
 
-                                            <button
-                                                onClick={runCode}
-                                                disabled={running}
-                                            >
-                                                {running ? "Running..." : "▶ Run Code"}
-                                            </button>
+                                            {exitCode !== null && (
+                                                <span className={`ide-exit-code ${
+                                                    exitCode === 0 ? "success" : "error"
+                                                }`}>
+                                                    Exit code: {exitCode}
+                                                </span>
+                                            )}
                                         </div>
 
-                                        {exitCode !== null && (
-                                            <p>
-                                                Exit code: {exitCode}
-                                            </p>
-                                        )}
-
-                                        <pre
-                                            style={{
-                                                whiteSpace:"pre-wrap",
-                                                overflowWrap:"anywhere",
-                                                minHeight:"70px",
-                                                maxHeight:"300px",
-                                                overflowY:"auto",
-                                                padding:"12px",
-                                                background:"#0d1017",
-                                                border:"1px solid #343947",
-                                                borderRadius:"5px",
-                                                color:"#d6f5d6"
-                                            }}
-                                        >
+                                        <pre className="ide-output">
                                             {output || (running
                                                 ? "Executing your program..."
                                                 : "Program output will appear here.")}
                                         </pre>
 
                                         {executionError && (
-                                            <>
-                                                <h4 style={{ color:"#ff8b8b" }}>
-                                                    Errors / Diagnostics
-                                                </h4>
+                                            <div className="ide-error">
+                                                <h4>Errors / Diagnostics</h4>
 
-                                                <pre
-                                                    style={{
-                                                        whiteSpace:"pre-wrap",
-                                                        overflowWrap:"anywhere",
-                                                        maxHeight:"250px",
-                                                        overflowY:"auto",
-                                                        padding:"12px",
-                                                        background:"#200f14",
-                                                        border:"1px solid #71343e",
-                                                        borderRadius:"5px",
-                                                        color:"#ffb4b4"
-                                                    }}
-                                                >
-                                                    {executionError}
-                                                </pre>
-                                            </>
+                                                <pre>{executionError}</pre>
+                                            </div>
                                         )}
                                     </div>
                                 </>
                             ) : (
-                                <div style={{ padding:"24px" }}>
-                                    Select a file to start editing.
+                                <div className="ide-placeholder">
+                                    <div className="ide-placeholder-icon">
+                                        {"</>"}
+                                    </div>
+
+                                    <h3>No file selected</h3>
+
+                                    <p>
+                                        Select a file from the explorer to start coding.
+                                    </p>
                                 </div>
                             )}
                         </section>

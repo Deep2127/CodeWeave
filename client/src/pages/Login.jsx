@@ -1,4 +1,6 @@
+
 import { useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { loginUser } from "../services/authService";
 
 function Login()
@@ -6,22 +8,31 @@ function Login()
     const [email,setEmail]=useState("");
     const [password,setPassword]=useState("");
     const [message,setMessage]=useState("");
+    const navigate=useNavigate();
 
-    const handleSubmit = async (event) => {
+    const handleSubmit = async (event) =>
+    {
         event.preventDefault();
 
-        const data = await loginUser({
-            email,
-            password
-        });
-
-        if(data.token)
+        try
         {
-            localStorage.setItem("token",data.token);
-            setMessage("Login successful");
+            const data = await loginUser({
+                email,
+                password
+            });
+
+            if(data.token)
+            {
+                localStorage.setItem("token",data.token);
+                navigate("/dashboard",{ replace:true });
+            }
+            else
+                setMessage(data.message);
         }
-        else
-            setMessage(data.message);
+        catch
+        {
+            setMessage("Unable to connect to server");
+        }
     };
 
     return (
