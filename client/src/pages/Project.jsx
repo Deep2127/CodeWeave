@@ -478,16 +478,21 @@ function Project()
 
             const data = await response.json();
 
+            setOutput(data.output || "");
+            setExecutionError(
+                data.message || data.error || ""
+            );
+            setExitCode(data.exitCode ?? null);
+
             if(!response.ok)
             {
-                setExecutionError(data.message || "Code execution failed");
-                setMessage("Execution failed");
+                setMessage(
+                    data.exitCode === 124 || response.status === 408
+                        ? "Execution timed out"
+                        : "Execution failed"
+                );
                 return;
             }
-
-            setOutput(data.output || "");
-            setExecutionError(data.error || "");
-            setExitCode(data.exitCode ?? null);
 
             setMessage(
                 data.exitCode === 0
