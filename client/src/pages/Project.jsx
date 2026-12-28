@@ -15,6 +15,7 @@ function Project()
     const [loading,setLoading] = useState(true);
     const [saving,setSaving] = useState(false);
     const [dirty,setDirty] = useState(false);
+    const [conflict,setConflict] = useState(false);
 
     const [input,setInput] = useState("");
     const [output,setOutput] = useState("");
@@ -26,6 +27,14 @@ function Project()
     const socketRef = useRef(null);
     const changeTimerRef = useRef(null);
     const applyingRemoteRef = useRef(false);
+    const revisionRef = useRef(0);
+    const pendingContentRef = useRef(null);
+    const sendingChangeRef = useRef(false);
+    const conflictRef = useRef(false);
+    const contentRef = useRef("");
+    const dirtyRef = useRef(false);
+    const editVersionRef = useRef(0);
+    const processPendingChangeRef = useRef(null);
 
     const activeFileId = selectedFile?._id;
 
@@ -38,6 +47,152 @@ function Project()
         setExecutionError("");
         setExitCode(null);
     };
+
+    const updateDirty = (value) => {
+        dirtyRef.current = value;
+        setDirty(value);
+    };
+
+    const updateConflict = (value) => {
+        conflictRef.current = value;
+        setConflict(value);
+    };
+
+    const updateFileRevision = (fileId,revision,updatedContent) => {
+        setFiles((previousFiles) =>
+            previousFiles.map((file) =>
+                file._id === fileId
+                    ? {
+                        ...file,
+                        revision,
+                        ...(updatedContent !== undefined
+                            ? { content:updatedContent }
+                            : {})
+                    }
+                    : file
+            )
+        );
+
+        setSelectedFile((previousFile) =>
+            previousFile?._id === fileId
+                ? {
+                    ...previousFile,
+                    revision,
+                    ...(updatedContent !== undefined
+                        ? { content:updatedContent }
+                        : {})
+                }
+                : previousFile
+        );
+    };
+
+    const applyRemoteContent = (fileId,remoteContent,revision) => {
+        applyingRemoteRef.current = true;
+
+        revisionRef.current = revision;
+        contentRef.current = remoteContent;
+        editVersionRef.current++;
+
+        updateDirty(false);
+
+        setContent(remoteContent);
+        updateFileRevision(fileId,revision,remoteContent);
+
+        window.setTimeout(() => {
+            applyingRemoteRef.current = false;
+        },100);
+    };
+
+    const processPendingChange = useCallback(() => {
+        const socket = socketRef.current;
+        const fileId = activeFileId;
+
+        if(
+            !socket?.connected ||
+            !fileId ||
+            sendingChangeRef.current ||
+            pendingContentRef.current === null ||
+            conflictRef.current
+        )
+            return;
+
+        const nextContent = pendingContentRef.current;
+        const sentRevision = revisionRef.current;
+        const sentEditVersion = editVersionRef.current;
+
+        pendingContentRef.current = null;
+        sendingChangeRef.current = true;
+
+        setSaving(true);
+        setMessage("Saving...");
+
+        socket.emit(
+            "file:change",
+            {
+                fileId,
+                content:nextContent,
+                revision:sentRevision
+            },
+            (result) => {
+                sendingChangeRef.current = false;
+
+                if(socketRef.current !== socket)
+                    return;
+
+                if(result?.conflict)
+                {
+                    updateConflict(true);
+                    setSaving(false);
+                    setCollaborationStatus("Edit conflict detected");
+                    setMessage("Another user saved newer changes. Your local edits have been preserved. Copy them before reloading.");
+                    return;
+                }
+
+                if(result?.error || !result?.ok)
+                {
+                    pendingContentRef.current = nextContent;
+                    setSaving(false);
+                    setCollaborationStatus(result?.error || "Save failed");
+                    setMessage(result?.error || "Unable to save changes");
+                    return;
+                }
+
+                revisionRef.current = result.revision;
+
+                updateFileRevision(
+                    fileId,
+                    result.revision,
+                    nextContent
+                );
+
+                const hasNewerEdits =
+                    editVersionRef.current !== sentEditVersion ||
+                    contentRef.current !== nextContent ||
+                    pendingContentRef.current !== null;
+
+                if(!hasNewerEdits)
+                {
+                    updateDirty(false);
+                    setMessage("All changes saved");
+                }
+                else
+                {
+                    updateDirty(true);
+                }
+
+                setSaving(false);
+
+                if(pendingContentRef.current !== null)
+                {
+                    processPendingChangeRef.current?.();
+                }
+            }
+        );
+    },[activeFileId]);
+
+    useEffect(() => {
+        processPendingChangeRef.current = processPendingChange;
+    },[processPendingChange]);
 
     useEffect(() => {
         let cancelled = false;
@@ -101,6 +256,13 @@ function Project()
 
         const fileId = activeFileId;
 
+        updateConflict(false);
+        updateDirty(false);
+
+        pendingContentRef.current = null;
+        sendingChangeRef.current = false;
+        editVersionRef.current = 0;
+
         const socket = io("http://localhost:5000", {
             auth:{ token }
         });
@@ -110,7 +272,10 @@ function Project()
         socket.on("connect", () => {
             setCollaborationStatus("Connected");
 
-            socket.emit("file:join", fileId, (result) => {
+            socket.emit("file:join",fileId,(result) => {
+                if(socketRef.current !== socket)
+                    return;
+
                 if(result?.error)
                 {
                     setCollaborationStatus(result.error);
@@ -119,28 +284,15 @@ function Project()
 
                 if(typeof result?.content === "string")
                 {
-                    applyingRemoteRef.current = true;
+                    revisionRef.current = result.revision ?? 0;
 
-                    setContent(result.content);
-                    setDirty(false);
-
-                    setFiles((previousFiles) =>
-                        previousFiles.map((file) =>
-                            file._id === fileId
-                                ? { ...file, content:result.content }
-                                : file
-                        )
+                    applyRemoteContent(
+                        fileId,
+                        result.content,
+                        revisionRef.current
                     );
 
-                    setSelectedFile((previousFile) =>
-                        previousFile?._id === fileId
-                            ? { ...previousFile, content:result.content }
-                            : previousFile
-                    );
-
-                    window.setTimeout(() => {
-                        applyingRemoteRef.current = false;
-                    },0);
+                    setMessage("Connected to live collaboration");
                 }
             });
         });
@@ -154,31 +306,37 @@ function Project()
         });
 
         socket.on("file:changed", (change) => {
+            if(socketRef.current !== socket)
+                return;
+
             if(change.fileId !== fileId)
                 return;
 
-            applyingRemoteRef.current = true;
+            if(change.revision <= revisionRef.current)
+                return;
 
-            setContent(change.content);
-            setDirty(false);
+            if(
+                dirtyRef.current ||
+                sendingChangeRef.current ||
+                pendingContentRef.current !== null
+            )
+            {
+                updateConflict(true);
 
-            setFiles((previousFiles) =>
-                previousFiles.map((file) =>
-                    file._id === fileId
-                        ? { ...file, content:change.content }
-                        : file
-                )
+                revisionRef.current = change.revision;
+
+                setCollaborationStatus("Edit conflict detected");
+                setMessage("Another user changed this file while you had unsaved edits. Your local content has been preserved. Copy it before reloading.");
+                return;
+            }
+
+            applyRemoteContent(
+                fileId,
+                change.content,
+                change.revision
             );
 
-            setSelectedFile((previousFile) =>
-                previousFile?._id === fileId
-                    ? { ...previousFile, content:change.content }
-                    : previousFile
-            );
-
-            window.setTimeout(() => {
-                applyingRemoteRef.current = false;
-            },0);
+            setMessage("Updated from collaborator");
         });
 
         return () => {
@@ -192,6 +350,9 @@ function Project()
 
             if(socketRef.current === socket)
                 socketRef.current = null;
+
+            pendingContentRef.current = null;
+            sendingChangeRef.current = false;
         };
     },[activeFileId]);
 
@@ -255,7 +416,10 @@ function Project()
 
             setSelectedFile(data.file);
             setContent(data.file.content || "");
-            setDirty(false);
+            contentRef.current = data.file.content || "";
+            revisionRef.current = data.file.revision ?? 0;
+            updateDirty(false);
+            updateConflict(false);
             setMessage("File created successfully");
             clearExecution();
         }
@@ -266,78 +430,59 @@ function Project()
     };
 
     const openFile = (file) => {
-        if(dirty)
+        if(dirtyRef.current)
         {
             if(!window.confirm("Discard unsaved changes and open another file?"))
                 return;
         }
 
+        if(changeTimerRef.current)
+        {
+            window.clearTimeout(changeTimerRef.current);
+            changeTimerRef.current = null;
+        }
+
+        pendingContentRef.current = null;
+        updateConflict(false);
+
         setSelectedFile(file);
         setContent(file.content || "");
-        setDirty(false);
+        contentRef.current = file.content || "";
+        revisionRef.current = file.revision ?? 0;
+        editVersionRef.current++;
+
+        updateDirty(false);
         setMessage("");
         clearExecution();
     };
 
-    const saveFile = useCallback(async () => {
-        if(!selectedFile || !dirty || saving)
+    const saveFile = useCallback(() => {
+        if(!selectedFile || !dirtyRef.current)
             return;
 
-        setSaving(true);
+        if(conflictRef.current)
+        {
+            setMessage("Resolve the edit conflict before saving.");
+            return;
+        }
+
+        if(!socketRef.current?.connected)
+        {
+            setMessage("Collaboration is disconnected. Changes cannot be saved.");
+            return;
+        }
+
+        if(changeTimerRef.current)
+        {
+            window.clearTimeout(changeTimerRef.current);
+            changeTimerRef.current = null;
+        }
+
+        pendingContentRef.current = contentRef.current;
         setMessage("Saving...");
 
-        try
-        {
-            const response = await fetch(
-                `http://localhost:5000/api/files/${selectedFile._id}`,
-                {
-                    method:"PUT",
-                    headers:{
-                        ...getHeaders(),
-                        "Content-Type":"application/json"
-                    },
-                    body:JSON.stringify({ content })
-                }
-            );
-
-            const data = await response.json();
-
-            if(!response.ok)
-            {
-                setMessage(data.message || "Unable to save file");
-                return;
-            }
-
-            setFiles((previousFiles) =>
-                previousFiles.map((file) =>
-                    file._id === selectedFile._id ? data.file : file
-                )
-            );
-
-            setSelectedFile(data.file);
-            setDirty(false);
-            setMessage("All changes saved");
-        }
-        catch
-        {
-            setMessage("Unable to connect to server");
-        }
-        finally
-        {
-            setSaving(false);
-        }
-    },[selectedFile,content,dirty,saving]);
-
-    useEffect(() => {
-        if(!dirty || !selectedFile)
-            return;
-
-        const timeout = setTimeout(() => {
-            saveFile();
-        },5000);
-
-        return () => clearTimeout(timeout);
-    },[content,dirty,selectedFile,saveFile]);
+        processPendingChangeRef.current?.();
+    },[selectedFile]);
 
     const renameFile = async () => {
         if(!selectedFile)
@@ -389,7 +534,7 @@ function Project()
         if(!selectedFile)
             return;
 
-        if(dirty)
+        if(dirtyRef.current || saving)
         {
             setMessage("Save or discard your unsaved changes before deleting this file.");
             return;
@@ -422,7 +567,10 @@ function Project()
 
             setSelectedFile(null);
             setContent("");
-            setDirty(false);
+            contentRef.current = "";
+            revisionRef.current = 0;
+            updateDirty(false);
+            updateConflict(false);
             setMessage("File deleted successfully");
             clearExecution();
         }
@@ -678,13 +826,18 @@ function Project()
                                             onChange={(value) => {
                                                 const nextContent = value ?? "";
 
-                                                setContent(nextContent);
-                                                setDirty(true);
+                                                if(applyingRemoteRef.current)
+                                                    return;
+
+                                                contentRef.current = nextContent;
+                                                editVersionRef.current++;
+
+                                                updateDirty(true);
                                                 setMessage("Unsaved changes");
                                                 clearExecution();
 
                                                 if(
-                                                    !applyingRemoteRef.current &&
+                                                    !conflictRef.current &&
                                                     socketRef.current?.connected
                                                 )
                                                 {
@@ -694,18 +847,13 @@ function Project()
                                                     }
 
                                                     changeTimerRef.current = window.setTimeout(() => {
-                                                        socketRef.current?.emit(
-                                                            "file:change",
-                                                            {
-                                                                fileId:activeFileId,
-                                                                content:nextContent
-                                                            },
-                                                            (result) => {
-                                                                if(result?.error)
-                                                                    setCollaborationStatus(result.error);
-                                                            }
-                                                        );
-                                                    },120);
+                                                        if(conflictRef.current)
+                                                            return;
+
+                                                        pendingContentRef.current = contentRef.current;
+
+                                                        processPendingChangeRef.current?.();
+                                                    },10000);
                                                 }
                                             }}
                                             theme="vs-dark"
@@ -721,6 +869,17 @@ function Project()
                                             }}
                                         />
                                     </div>
+
+                                    {conflict && (
+                                        <div className="ide-error">
+                                            <h4>Collaboration conflict</h4>
+                                            <p>
+                                                Another user saved changes while you were editing.
+                                                Your local content has been preserved in this editor.
+                                                Copy your changes before reopening the file.
+                                            </p>
+                                        </div>
+                                    )}
 
                                     <div className="ide-console">
                                         <div className="ide-console-heading">
