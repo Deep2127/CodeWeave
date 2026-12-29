@@ -18,8 +18,11 @@
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
     "jsonwebtoken": "^9.0.3",
+    "lib0": "^0.2.121",
     "mongoose": "^9.9.4",
-    "socket.io": "^4.8.4"
+    "socket.io": "^4.8.4",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33"
   },
   "devDependencies": {
     "nodemon": "^3.1.11"

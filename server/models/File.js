@@ -1,3 +1,4 @@
+
 const mongoose = require("mongoose");
 
 const fileSchema = new mongoose.Schema(
@@ -22,6 +23,12 @@ const fileSchema = new mongoose.Schema(
         content: {
             type: String,
             default: ""
+        },
+
+        revision: {
+            type: Number,
+            default: 0,
+            min: 0
         }
     },
     {

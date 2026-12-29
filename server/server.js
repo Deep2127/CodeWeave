@@ -15,7 +15,10 @@ const attachCollaborationSockets = require("./sockets/collaborationSocket");
 
 const app = express();
 const httpServer = http.createServer(app);
-attachCollaborationSockets(httpServer);
+
+const io = attachCollaborationSockets(httpServer);
+
+app.set("io",io);
 
 app.use(cors());
 app.use(express.json({ limit:"64kb" }));
@@ -37,11 +40,12 @@ app.post("/api/execute",authMiddleware,async (req,res) =>
     const { code, language, input = "" } = req.body;
 
     const supportedLanguages = [
-    "c",
-    "cpp",
-    "java",
-    "python",
-    "javascript"];
+        "c",
+        "cpp",
+        "java",
+        "python",
+        "javascript"
+    ];
 
     if(!supportedLanguages.includes(language))
     {

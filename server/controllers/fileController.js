@@ -1,74 +1,111 @@
+
 const File = require("../models/File");
 const Project = require("../models/Project");
 const RoomMember = require("../models/RoomMember");
 
-const createFile = async (req, res) => {
-    try {
-        const { projectId, name, language } = req.body;
+const projectRoom = projectId => `project:${projectId}`;
 
-        if (!projectId || !name || !language) {
+const broadcastFileEvent = (req,projectId,event,data) =>
+{
+    const io = req.app.get("io");
+
+    if(io)
+    {
+        io.to(projectRoom(String(projectId))).emit(
+            event,
+            data
+        );
+    }
+};
+
+const createFile = async (req,res) =>
+{
+    try
+    {
+        const { projectId,name,language } = req.body;
+
+        if(!projectId || !name?.trim() || !language)
+        {
             return res.status(400).json({
-                message: "Project ID, file name and language are required"
+                message:"Project ID, file name and language are required"
             });
         }
 
         const project = await Project.findById(projectId);
 
-        if (!project) {
+        if(!project)
+        {
             return res.status(404).json({
-                message: "Project not found"
+                message:"Project not found"
             });
         }
 
         const member = await RoomMember.findOne({
-            roomId: project.roomId,
-            userId: req.userId
+            roomId:project.roomId,
+            userId:req.userId
         });
 
-        if (!member) {
+        if(!member)
+        {
             return res.status(403).json({
-                message: "You are not a member of this room"
+                message:"You are not a member of this room"
             });
         }
 
         const file = await File.create({
             projectId,
-            name,
+            name:name.trim(),
             language,
-            content: ""
+            content:"",
+            revision:0
         });
 
+        broadcastFileEvent(
+            req,
+            projectId,
+            "file:created",
+            { file }
+        );
+
         res.status(201).json({
-            message: "File created successfully",
+            message:"File created successfully",
             file
         });
-    } catch (error) {
+    }
+    catch(error)
+    {
+        console.error("Create file failed:",error.message);
+
         res.status(500).json({
-            message: "Server error"
+            message:"Server error"
         });
     }
 };
 
-const getFiles = async (req, res) => {
-    try {
+const getFiles = async (req,res) =>
+{
+    try
+    {
         const { projectId } = req.params;
 
         const project = await Project.findById(projectId);
 
-        if (!project) {
+        if(!project)
+        {
             return res.status(404).json({
-                message: "Project not found"
+                message:"Project not found"
             });
         }
 
         const member = await RoomMember.findOne({
-            roomId: project.roomId,
-            userId: req.userId
+            roomId:project.roomId,
+            userId:req.userId
         });
 
-        if (!member) {
+        if(!member)
+        {
             return res.status(403).json({
-                message: "You are not a member of this room"
+                message:"You are not a member of this room"
             });
         }
 
@@ -77,156 +114,233 @@ const getFiles = async (req, res) => {
         res.json({
             files
         });
-    } catch (error) {
+    }
+    catch(error)
+    {
         res.status(500).json({
-            message: "Server error"
+            message:"Server error"
         });
     }
 };
 
-const updateFile = async (req, res) => {
-    try {
+const updateFile = async (req,res) =>
+{
+    try
+    {
         const { fileId } = req.params;
-        const { content } = req.body;
+        const { content,revision } = req.body;
 
-        if (content === undefined) {
+        if(typeof content !== "string")
+        {
             return res.status(400).json({
-                message: "File content is required"
+                message:"File content is required"
+            });
+        }
+
+        if(!Number.isInteger(revision) || revision < 0)
+        {
+            return res.status(400).json({
+                message:"A valid file revision is required"
             });
         }
 
         const file = await File.findById(fileId);
 
-        if (!file) {
+        if(!file)
+        {
             return res.status(404).json({
-                message: "File not found"
+                message:"File not found"
             });
         }
 
         const project = await Project.findById(file.projectId);
 
-        if (!project) {
+        if(!project)
+        {
             return res.status(404).json({
-                message: "Project not found"
+                message:"Project not found"
             });
         }
 
         const member = await RoomMember.findOne({
-            roomId: project.roomId,
-            userId: req.userId
+            roomId:project.roomId,
+            userId:req.userId
         });
 
-        if (!member) {
+        if(!member)
+        {
             return res.status(403).json({
-                message: "You are not a member of this room"
+                message:"You are not a member of this room"
             });
         }
 
-        file.content = content;
-        await file.save();
+        const updatedFile = await File.findOneAndUpdate(
+            {
+                _id:fileId,
+                revision
+            },
+            {
+                $set:{ content },
+                $inc:{ revision:1 }
+            },
+            {
+                new:true,
+                runValidators:true
+            }
+        );
+
+        if(!updatedFile)
+        {
+            const latestFile = await File.findById(fileId);
+
+            if(!latestFile)
+            {
+                return res.status(404).json({
+                    message:"File not found"
+                });
+            }
+
+            return res.status(409).json({
+                message:"File has been modified by another user",
+                conflict:true,
+                latestFile
+            });
+        }
 
         res.json({
-            message: "File updated successfully",
-            file
+            message:"File updated successfully",
+            file:updatedFile
         });
-    } catch (error) {
+    }
+    catch(error)
+    {
         res.status(500).json({
-            message: "Server error"
+            message:"Server error"
         });
     }
 };
 
-const deleteFile = async (req, res) => {
-    try {
+const deleteFile = async (req,res) =>
+{
+    try
+    {
         const { fileId } = req.params;
 
         const file = await File.findById(fileId);
 
-        if (!file) {
+        if(!file)
+        {
             return res.status(404).json({
-                message: "File not found"
+                message:"File not found"
             });
         }
 
         const project = await Project.findById(file.projectId);
 
-        if (!project) {
+        if(!project)
+        {
             return res.status(404).json({
-                message: "Project not found"
+                message:"Project not found"
             });
         }
 
         const member = await RoomMember.findOne({
-            roomId: project.roomId,
-            userId: req.userId
+            roomId:project.roomId,
+            userId:req.userId
         });
 
-        if (!member) {
+        if(!member)
+        {
             return res.status(403).json({
-                message: "You are not a member of this room"
+                message:"You are not a member of this room"
             });
         }
 
         await File.findByIdAndDelete(fileId);
 
+        broadcastFileEvent(
+            req,
+            file.projectId,
+            "file:deleted",
+            { fileId:String(fileId) }
+        );
+
         res.json({
-            message: "File deleted successfully"
+            message:"File deleted successfully"
         });
-    } catch (error) {
+    }
+    catch(error)
+    {
         res.status(500).json({
-            message: "Server error"
+            message:"Server error"
         });
     }
 };
 
-const renameFile = async (req, res) => {
-    try {
+const renameFile = async (req,res) =>
+{
+    try
+    {
         const { fileId } = req.params;
         const { name } = req.body;
 
-        if (!name) {
+        if(typeof name !== "string" || !name.trim())
+        {
             return res.status(400).json({
-                message: "File name is required"
+                message:"File name is required"
             });
         }
 
         const file = await File.findById(fileId);
 
-        if (!file) {
+        if(!file)
+        {
             return res.status(404).json({
-                message: "File not found"
+                message:"File not found"
             });
         }
 
         const project = await Project.findById(file.projectId);
 
-        if (!project) {
+        if(!project)
+        {
             return res.status(404).json({
-                message: "Project not found"
+                message:"Project not found"
             });
         }
 
         const member = await RoomMember.findOne({
-            roomId: project.roomId,
-            userId: req.userId
+            roomId:project.roomId,
+            userId:req.userId
         });
 
-        if (!member) {
+        if(!member)
+        {
             return res.status(403).json({
-                message: "You are not a member of this room"
+                message:"You are not a member of this room"
             });
         }
 
-        file.name = name;
+        file.name = name.trim();
+
         await file.save();
 
+        broadcastFileEvent(
+            req,
+            file.projectId,
+            "file:renamed",
+            { file }
+        );
+
         res.json({
-            message: "File renamed successfully",
+            message:"File renamed successfully",
             file
         });
-    } catch (error) {
+    }
+    catch(error)
+    {
         res.status(500).json({
-            message: "Server error"
+            message:"Server error"
         });
     }
 };
