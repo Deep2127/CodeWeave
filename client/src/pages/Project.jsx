@@ -116,6 +116,7 @@
 
         const [files,setFiles] = useState([]);
         const [selectedFile,setSelectedFile] = useState(null);
+        const [openTabs,setOpenTabs] = useState([]);
         const [content,setContent] = useState("");
         const [message,setMessage] = useState("");
         const [loading,setLoading] = useState(true);
@@ -353,6 +354,10 @@
                     previousFiles.filter(
                         file => String(file._id) !== deletedFileId
                     )
+                );
+
+                setOpenTabs(previousTabs =>
+                    previousTabs.filter(file => String(file._id) !== deletedFileId)
                 );
 
                 setSelectedFile(previousFile => {
@@ -806,6 +811,11 @@
                 upsertFile(data.file);
 
                 setSelectedFile(data.file);
+                setOpenTabs(previousTabs =>
+                    previousTabs.some(file => file._id === data.file._id)
+                        ? previousTabs.map(file => file._id === data.file._id ? data.file : file)
+                        : [...previousTabs,data.file]
+                );
                 setContent(data.file.content || "");
                 updateDirty(false);
                 setMessage("File created successfully");
@@ -818,17 +828,38 @@
         };
 
         const openFile = (file) => {
-            if(dirtyRef.current)
-            {
-                if(!window.confirm("Discard unsaved changes and open another file?"))
-                    return;
-            }
+            setOpenTabs(previousTabs =>
+                previousTabs.some(tab => tab._id === file._id)
+                    ? previousTabs
+                    : [...previousTabs,file]
+            );
 
             setSelectedFile(file);
             setContent(file.content || "");
             updateDirty(false);
             setMessage("");
             clearExecution();
+        };
+
+        const closeTab = (fileId) => {
+            const tabIndex = openTabs.findIndex(file => file._id === fileId);
+
+            if(tabIndex === -1)
+                return;
+
+            const remainingTabs = openTabs.filter(file => file._id !== fileId);
+            setOpenTabs(remainingTabs);
+
+            if(selectedFile?._id !== fileId)
+                return;
+
+            const nextFile = remainingTabs[Math.max(0,tabIndex - 1)] || remainingTabs[0] || null;
+
+            setSelectedFile(nextFile);
+            setContent(nextFile?.content || "");
+            updateDirty(false);
+            clearExecution();
+            setMessage("");
         };
 
         const saveFile = useCallback(() => {
@@ -871,6 +902,9 @@
 
                 upsertFile(data.file);
                 setSelectedFile(data.file);
+                setOpenTabs(previousTabs =>
+                    previousTabs.map(file => file._id === data.file._id ? data.file : file)
+                );
                 setMessage("File renamed successfully");
             }
             catch
@@ -912,6 +946,9 @@
 
                 setFiles(previousFiles =>
                     previousFiles.filter(file => file._id !== selectedFile._id)
+                );
+                setOpenTabs(previousTabs =>
+                    previousTabs.filter(file => file._id !== selectedFile._id)
                 );
 
                 setSelectedFile(null);
@@ -1183,6 +1220,33 @@
                             </aside>
 
                             <section className="ide-main">
+                                {openTabs.length > 0 && (
+                                    <div className="ide-tab-bar">
+                                        {openTabs.map(file => (
+                                            <div
+                                                key={file._id}
+                                                className={`ide-tab ${selectedFile?._id === file._id ? "active" : ""}`}
+                                            >
+                                                <button
+                                                    className="ide-tab-select"
+                                                    onClick={() => openFile(file)}
+                                                    title={file.name}
+                                                >
+                                                    {file.name}
+                                                </button>
+                                                <button
+                                                    className="ide-tab-close"
+                                                    onClick={() => closeTab(file._id)}
+                                                    aria-label={`Close ${file.name}`}
+                                                    title={`Close ${file.name}`}
+                                                >
+                                                    ×
+                                                </button>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+
                                 {selectedFile ? (
                                     <>
                                         <div className="ide-editor-header">
@@ -1213,9 +1277,9 @@
                                                         inherit:true,
                                                         rules:[],
                                                         colors:{
-                                                            "editor.selectionBackground":"#00000000",
-                                                            "editor.inactiveSelectionBackground":"#00000000",
-                                                            "editor.selectionHighlightBackground":"#00000000",
+                                                            "editor.selectionBackground":"#264F78",
+                                                            "editor.inactiveSelectionBackground":"#3A3D41",
+                                                            "editor.selectionHighlightBackground":"#264F7850",
                                                             "editor.wordHighlightBackground":"#00000000",
                                                             "editor.wordHighlightStrongBackground":"#00000000"
                                                         }

@@ -986,3 +986,53 @@ textarea:focus
     border-radius:50%;
     background:#61afef;
 }
+.ide-tab-bar
+{
+    display:flex;
+    align-items:stretch;
+    overflow-x:auto;
+    background:#171a21;
+    border-bottom:1px solid #303641;
+}
+
+.ide-tab
+{
+    display:flex;
+    align-items:center;
+    border-right:1px solid #303641;
+    background:#20242d;
+}
+
+.ide-tab.active
+{
+    background:#282e39;
+    border-bottom:2px solid #61afef;
+}
+
+.ide-tab-select,
+.ide-tab-close
+{
+    border:0;
+    border-radius:0;
+    background:transparent;
+    color:#c5cbd5;
+    cursor:pointer;
+}
+
+.ide-tab-select
+{
+    padding:11px 12px;
+    font-size:13px;
+}
+
+.ide-tab-close
+{
+    padding:8px 10px;
+    font-size:18px;
+}
+
+.ide-tab-close:hover
+{
+    color:#e06c75;
+    background:#343b48;
+}

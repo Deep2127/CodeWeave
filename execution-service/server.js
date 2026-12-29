@@ -19,27 +19,27 @@ const languageConfig = {
     c:{
         image:"gcc:14",
         filename:"main.c",
-        command:"gcc -std=c17 -O2 -pipe /workspace/main.c -o /tmp/program && /tmp/program"
+        command:"if gcc -std=c17 -O2 -pipe /workspace/main.c -o /tmp/program; then exec /tmp/program; else printf '\\n__CODEWEAVE_COMPILE_ERROR__\\n' >&2; exit 125; fi"
     },
     cpp:{
         image:"gcc:14",
         filename:"main.cpp",
-        command:"g++ -std=c++17 -O2 -pipe /workspace/main.cpp -o /tmp/program && /tmp/program"
+        command:"if g++ -std=c++17 -O2 -pipe /workspace/main.cpp -o /tmp/program; then exec /tmp/program; else printf '\\n__CODEWEAVE_COMPILE_ERROR__\\n' >&2; exit 125; fi"
     },
     python:{
         image:"python:3.13-alpine",
         filename:"main.py",
-        command:"python /workspace/main.py"
+        command:"exec python /workspace/main.py"
     },
     javascript:{
         image:"node:22-alpine",
         filename:"main.js",
-        command:"node /workspace/main.js"
+        command:"exec node /workspace/main.js"
     },
     java:{
         image:"eclipse-temurin:21-jdk",
         filename:"Main.java",
-        command:"javac -d /tmp /workspace/Main.java && java -cp /tmp Main"
+        command:"if javac -d /tmp /workspace/Main.java; then exec java -cp /tmp Main; else printf '\\n__CODEWEAVE_COMPILE_ERROR__\\n' >&2; exit 125; fi"
     }
 };
 
@@ -53,34 +53,41 @@ app.get("/",(req,res) =>
 
 app.post("/execute",async (req,res) =>
 {
-    const { code, language, input = "" } = req.body;
+    const { code,language,input = "" } = req.body;
 
     if(!languageConfig[language])
     {
         return res.status(400).json({
             message:"Unsupported language",
-            supportedLanguages:Object.keys(languageConfig)
+            status:"failed",
+            errorType:"validation"
         });
     }
 
     if(typeof code !== "string" || code.trim().length === 0)
     {
         return res.status(400).json({
-            message:"Code is required"
+            message:"Code is required",
+            status:"failed",
+            errorType:"validation"
         });
     }
 
     if(Buffer.byteLength(code,"utf8") > MAX_CODE_SIZE)
     {
         return res.status(400).json({
-            message:"Code exceeds the 64KB limit"
+            message:"Code exceeds the 64KB limit",
+            status:"failed",
+            errorType:"validation"
         });
     }
 
     if(typeof input !== "string" || input.length > MAX_INPUT_SIZE)
     {
         return res.status(400).json({
-            message:"Input must be text no longer than 10000 characters"
+            message:"Input must be text no longer than 10000 characters",
+            status:"failed",
+            errorType:"validation"
         });
     }
 
@@ -127,10 +134,6 @@ app.post("/execute",async (req,res) =>
             config.command
         ];
 
-        const stdinData = input.length > 0 && !input.endsWith("\n")
-            ? input + "\n"
-            : input;
-
         const result = await new Promise((resolve) =>
         {
             const child = execFile(
@@ -145,15 +148,24 @@ app.post("/execute",async (req,res) =>
                 {
                     resolve({
                         error,
-                        stdout,
-                        stderr
+                        stdout:stdout || "",
+                        stderr:stderr || ""
                     });
                 }
             );
 
             child.stdin.on("error",() => {});
-            child.stdin.end(stdinData);
+            child.stdin.end(input);
         });
+
+        const compileMarker = "__CODEWEAVE_COMPILE_ERROR__";
+
+        const compilationFailed =
+            result.stderr.includes(compileMarker);
+
+        const stderr = result.stderr
+            .replace(compileMarker,"")
+            .trim();
 
         if(result.error?.killed || result.error?.code === "ETIMEDOUT")
         {
@@ -165,26 +177,65 @@ app.post("/execute",async (req,res) =>
             );
 
             return res.status(408).json({
-                output:result.stdout || "",
-                error:"Execution timed out",
+                stdout:result.stdout,
+                stderr,
+                output:result.stdout,
+                error:"Execution timed out after 10 seconds.",
+                message:"Execution timed out after 10 seconds.",
+                errorType:"timeout",
+                status:"timed_out",
+                timedOut:true,
                 exitCode:124
+            });
+        }
+
+        if(compilationFailed)
+        {
+            return res.json({
+                stdout:result.stdout,
+                stderr,
+                output:result.stdout,
+                error:stderr,
+                message:"Compilation failed. Check the compiler diagnostics.",
+                errorType:"compilation",
+                status:"compilation_error",
+                timedOut:false,
+                exitCode:1
             });
         }
 
         if(result.error)
         {
+            const exitCode = typeof result.error.code === "number"
+                ? result.error.code
+                : 1;
+
+            const runtimeMessage = result.error.signal
+                ? `Program terminated by signal ${result.error.signal}.`
+                : `Program exited with code ${exitCode}.`;
+
             return res.json({
-                output:result.stdout || "",
-                error:result.stderr || result.error.message,
-                exitCode:typeof result.error.code === "number"
-                    ? result.error.code
-                    : 1
+                stdout:result.stdout,
+                stderr,
+                output:result.stdout,
+                error:stderr,
+                message:runtimeMessage,
+                errorType:"runtime",
+                status:"runtime_error",
+                timedOut:false,
+                exitCode
             });
         }
 
         return res.json({
-            output:result.stdout || "",
-            error:result.stderr || "",
+            stdout:result.stdout,
+            stderr,
+            output:result.stdout,
+            error:stderr,
+            message:"Execution completed successfully.",
+            errorType:null,
+            status:"success",
+            timedOut:false,
             exitCode:0
         });
     }
@@ -193,7 +244,15 @@ app.post("/execute",async (req,res) =>
         console.error("Execution service error:",error);
 
         return res.status(500).json({
-            message:"Execution service failed"
+            stdout:"",
+            stderr:"",
+            output:"",
+            error:"Execution service failed.",
+            message:error.message,
+            errorType:"execution_service",
+            status:"failed",
+            timedOut:false,
+            exitCode:1
         });
     }
     finally
