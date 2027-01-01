@@ -1,6 +1,7 @@
 
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
+import { API_BASE_URL } from "../services/apiConfig";
 
 function Room()
 {
@@ -35,7 +36,7 @@ function Room()
                 };
 
                 const roomResponse = await fetch(
-                    `http://localhost:5000/api/rooms/${roomId}`,
+                    `${API_BASE_URL}/rooms/${roomId}`,
                     { headers }
                 );
 
@@ -55,7 +56,7 @@ function Room()
                 setRoom(roomData.room);
 
                 const projectResponse = await fetch(
-                    `http://localhost:5000/api/projects/${roomId}`,
+                    `${API_BASE_URL}/projects/${roomId}`,
                     { headers }
                 );
 
@@ -108,7 +109,7 @@ function Room()
             }
 
             const response = await fetch(
-                "http://localhost:5000/api/projects",
+                `${API_BASE_URL}/projects`,
                 {
                     method:"POST",
                     headers:{

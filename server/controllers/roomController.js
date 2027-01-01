@@ -6,18 +6,18 @@ const createRoom = async (req, res) => {
     try {
         const { name } = req.body;
 
-        if (!name) {
+        if(typeof name !== "string" || !name.trim() || name.trim().length > 80) {
             return res.status(400).json({
-                message: "Room name is required"
+                message: "Room name must be between 1 and 80 characters"
             });
         }
 
-        const roomId = crypto.randomBytes(4).toString("hex");
+        const roomId = crypto.randomBytes(16).toString("hex");
 
         const room = await Room.create({
             roomId,
             ownerId: req.userId,
-            name
+            name:name.trim()
         });
 
         await RoomMember.create({
@@ -40,6 +40,13 @@ const createRoom = async (req, res) => {
 const joinRoom = async (req, res) => {
     try {
         const { roomId } = req.params;
+
+        if(typeof roomId !== "string" || !/^[a-f0-9]{8,32}$/i.test(roomId))
+        {
+            return res.status(400).json({
+                message: "Room ID is invalid"
+            });
+        }
 
         const room = await Room.findOne({ roomId });
 
@@ -80,6 +87,13 @@ const joinRoom = async (req, res) => {
 const getRoom = async (req, res) => {
     try {
         const { roomId } = req.params;
+
+        if(typeof roomId !== "string" || !/^[a-f0-9]{8,32}$/i.test(roomId))
+        {
+            return res.status(400).json({
+                message: "Room ID is invalid"
+            });
+        }
 
         const room = await Room.findOne({ roomId });
 

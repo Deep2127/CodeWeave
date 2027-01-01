@@ -3,9 +3,12 @@ const express = require("express");
 const http = require("http");
 const cors = require("cors");
 const fetch = global.fetch;
-require("dotenv").config();
+const mongoose = require("mongoose");
+const path = require("path");
+require("dotenv").config({ path:path.resolve(__dirname,"..",".env") });
 
 const connectDB = require("./config/db");
+const { corsOptions } = require("./config/cors");
 const authRoutes = require("./routes/authRoutes");
 const roomRoutes = require("./routes/roomRoutes");
 const projectRoutes = require("./routes/projectRoutes");
@@ -15,13 +18,12 @@ const attachCollaborationSockets = require("./sockets/collaborationSocket");
 
 const app = express();
 const httpServer = http.createServer(app);
-
-const io = attachCollaborationSockets(httpServer);
+const { io,flushPendingSaves } = attachCollaborationSockets(httpServer);
 
 app.set("io",io);
 
-app.use(cors());
-app.use(express.json({ limit:"64kb" }));
+app.use(cors(corsOptions));
+app.use(express.json({ limit:"128kb" }));
 
 app.use("/api/auth",authRoutes);
 app.use("/api/rooms",roomRoutes);
@@ -74,21 +76,30 @@ app.post("/api/execute",authMiddleware,async (req,res) =>
         });
     }
 
+    const executionServiceUrl = (
+        process.env.EXECUTION_SERVICE_URL || "http://127.0.0.1:5001"
+    ).replace(/\/+$/,"" );
+    const timeoutMs = Number(process.env.EXECUTION_PROXY_TIMEOUT_MS || 15000);
     const controller = new AbortController();
     const timeout = setTimeout(() =>
     {
         controller.abort();
-    },15000);
+    },timeoutMs);
 
     try
     {
+        const headers = {
+            "Content-Type":"application/json"
+        };
+
+        if(process.env.EXECUTION_SERVICE_TOKEN)
+            headers.Authorization = `Bearer ${process.env.EXECUTION_SERVICE_TOKEN}`;
+
         const executionResponse = await fetch(
-            "http://127.0.0.1:5001/execute",
+            `${executionServiceUrl}/execute`,
             {
                 method:"POST",
-                headers:{
-                    "Content-Type":"application/json"
-                },
+                headers,
                 body:JSON.stringify({
                     code,
                     language,
@@ -148,8 +159,8 @@ app.post("/api/execute",authMiddleware,async (req,res) =>
             stdout:"",
             stderr:"",
             output:"",
-            error:"Unable to connect to the execution service.",
-            message:"Make sure the execution service is running on port 5001.",
+                error:"Unable to connect to the execution service.",
+                message:"Check that EXECUTION_SERVICE_URL is reachable.",
             errorType:"execution_service",
             status:"failed",
             timedOut:false,
@@ -162,11 +173,107 @@ app.post("/api/execute",authMiddleware,async (req,res) =>
     }
 });
 
-const PORT = process.env.PORT || 5000;
-
-connectDB();
-
-httpServer.listen(PORT,() =>
+function validateEnvironment()
 {
-    console.log(`Server running on port ${PORT}`);
+    if(!process.env.MONGODB_URI)
+        throw new Error("MONGODB_URI must be set");
+
+    if(
+        !process.env.JWT_SECRET ||
+        Buffer.byteLength(process.env.JWT_SECRET,"utf8") < 32 ||
+        process.env.JWT_SECRET.startsWith("replace-")
+    )
+    {
+        throw new Error("JWT_SECRET must be a non-placeholder value of at least 32 bytes");
+    }
+
+    if(
+        process.env.NODE_ENV === "production" &&
+        (
+            !process.env.EXECUTION_SERVICE_TOKEN ||
+            Buffer.byteLength(process.env.EXECUTION_SERVICE_TOKEN,"utf8") < 32 ||
+            process.env.EXECUTION_SERVICE_TOKEN.startsWith("replace-")
+        )
+    )
+    {
+        throw new Error("EXECUTION_SERVICE_TOKEN must be a non-placeholder value of at least 32 bytes in production");
+    }
+
+    const timeoutMs = Number(process.env.EXECUTION_PROXY_TIMEOUT_MS || 15000);
+
+    if(!Number.isInteger(timeoutMs) || timeoutMs < 1000)
+        throw new Error("EXECUTION_PROXY_TIMEOUT_MS must be an integer of at least 1000");
+
+    const executionServiceUrl = process.env.EXECUTION_SERVICE_URL || "http://127.0.0.1:5001";
+    const parsedExecutionUrl = new URL(executionServiceUrl);
+
+    if(!["http:","https:"].includes(parsedExecutionUrl.protocol))
+        throw new Error("EXECUTION_SERVICE_URL must use HTTP or HTTPS");
+}
+
+async function startServer()
+{
+    validateEnvironment();
+    await connectDB();
+
+    const port = Number(process.env.PORT || 5000);
+
+    if(!Number.isInteger(port) || port < 1 || port > 65535)
+        throw new Error("PORT must be a valid TCP port");
+
+    await new Promise((resolve,reject) => {
+        const onError = error => {
+            httpServer.off("listening",onListening);
+            reject(error);
+        };
+        const onListening = () => {
+            httpServer.off("error",onError);
+            resolve();
+        };
+
+        httpServer.once("error",onError);
+        httpServer.once("listening",onListening);
+        httpServer.listen(port);
+    });
+
+    console.log(`Server running on port ${port}`);
+}
+
+let shuttingDown = false;
+
+async function shutdown(signal)
+{
+    if(shuttingDown)
+        return;
+
+    shuttingDown = true;
+    console.log(`Received ${signal}; shutting down`);
+
+    const forceExitTimer = setTimeout(() => {
+        console.error("Graceful shutdown timed out");
+        process.exit(1);
+    },10000);
+    forceExitTimer.unref();
+
+    try
+    {
+        await new Promise(resolve => io.close(resolve));
+        await flushPendingSaves();
+        await mongoose.disconnect();
+        clearTimeout(forceExitTimer);
+        console.log("Shutdown complete");
+    }
+    catch(error)
+    {
+        console.error("Graceful shutdown failed:",error.message);
+        process.exitCode = 1;
+    }
+}
+
+process.once("SIGINT",() => shutdown("SIGINT"));
+process.once("SIGTERM",() => shutdown("SIGTERM"));
+
+startServer().catch(error => {
+    console.error("Server startup failed:",error.message);
+    process.exitCode = 1;
 });

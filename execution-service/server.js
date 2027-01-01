@@ -5,15 +5,62 @@ const fs = require("fs/promises");
 const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
+require("dotenv").config({ path:path.resolve(__dirname,"..",".env") });
 
 const app = express();
 const PORT = process.env.EXECUTION_PORT || 5001;
+const HOST = process.env.EXECUTION_HOST || "127.0.0.1";
 
 const EXECUTION_TIMEOUT = 10000;
 const MAX_CODE_SIZE = 64000;
 const MAX_INPUT_SIZE = 10000;
+const MAX_CONCURRENT_EXECUTIONS = Number(process.env.MAX_CONCURRENT_EXECUTIONS || 2);
+let activeExecutions = 0;
+
+if(!Number.isInteger(MAX_CONCURRENT_EXECUTIONS) || MAX_CONCURRENT_EXECUTIONS < 1)
+    throw new Error("MAX_CONCURRENT_EXECUTIONS must be a positive integer");
+
+if(
+    process.env.NODE_ENV === "production" &&
+    (
+        !process.env.EXECUTION_SERVICE_TOKEN ||
+        Buffer.byteLength(process.env.EXECUTION_SERVICE_TOKEN,"utf8") < 32 ||
+        process.env.EXECUTION_SERVICE_TOKEN.startsWith("replace-")
+    )
+)
+{
+    throw new Error("EXECUTION_SERVICE_TOKEN must be a non-placeholder value of at least 32 bytes in production");
+}
 
 app.use(express.json({ limit:"128kb" }));
+
+function requireServiceToken(req,res,next)
+{
+    const expectedToken = process.env.EXECUTION_SERVICE_TOKEN;
+
+    if(!expectedToken && process.env.NODE_ENV !== "production")
+        return next();
+
+    const authorization = req.get("authorization") || "";
+    const suppliedToken = authorization.startsWith("Bearer ")
+        ? authorization.slice(7)
+        : "";
+    const expectedBuffer = Buffer.from(expectedToken || "");
+    const suppliedBuffer = Buffer.from(suppliedToken);
+
+    if(
+        expectedBuffer.length === 0 ||
+        expectedBuffer.length !== suppliedBuffer.length ||
+        !crypto.timingSafeEqual(expectedBuffer,suppliedBuffer)
+    )
+    {
+        return res.status(401).json({
+            message:"Unauthorized"
+        });
+    }
+
+    return next();
+}
 
 const languageConfig = {
     c:{
@@ -51,7 +98,7 @@ app.get("/",(req,res) =>
     });
 });
 
-app.post("/execute",async (req,res) =>
+app.post("/execute",requireServiceToken,async (req,res) =>
 {
     const { code,language,input = "" } = req.body;
 
@@ -90,6 +137,18 @@ app.post("/execute",async (req,res) =>
             errorType:"validation"
         });
     }
+
+    if(activeExecutions >= MAX_CONCURRENT_EXECUTIONS)
+    {
+        res.set("Retry-After","3");
+        return res.status(429).json({
+            message:"Execution service is busy. Try again shortly.",
+            status:"failed",
+            errorType:"capacity"
+        });
+    }
+
+    activeExecutions++;
 
     const config = languageConfig[language];
 
@@ -248,7 +307,7 @@ app.post("/execute",async (req,res) =>
             stderr:"",
             output:"",
             error:"Execution service failed.",
-            message:error.message,
+            message:"The execution service encountered an internal error.",
             errorType:"execution_service",
             status:"failed",
             timedOut:false,
@@ -264,10 +323,12 @@ app.post("/execute",async (req,res) =>
                 force:true
             }).catch(() => {});
         }
+
+        activeExecutions--;
     }
 });
 
-app.listen(PORT,"127.0.0.1",() =>
+app.listen(PORT,HOST,() =>
 {
-    console.log("Execution service running on port " + PORT);
+    console.log(`Execution service running on ${HOST}:${PORT}`);
 });

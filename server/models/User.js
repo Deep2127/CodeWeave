@@ -6,7 +6,9 @@ const userSchema = new mongoose.Schema(
             type: String,
             required: true,
             unique: true,
-            trim: true
+            trim: true,
+            minlength: 3,
+            maxlength: 32
         },
 
         email: {
@@ -14,7 +16,8 @@ const userSchema = new mongoose.Schema(
             required: true,
             unique: true,
             lowercase: true,
-            trim: true
+            trim: true,
+            maxlength: 254
         },
 
         password: {

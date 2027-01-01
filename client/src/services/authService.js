@@ -1,7 +1,7 @@
-const API_URL = "http://localhost:5000/api";
+import { API_BASE_URL } from "./apiConfig";
 
 export const registerUser = async (userData) => {
-    const response = await fetch(`${API_URL}/auth/register`, {
+    const response = await fetch(`${API_BASE_URL}/auth/register`, {
         method: "POST",
         headers: {
             "Content-Type": "application/json"
@@ -13,7 +13,7 @@ export const registerUser = async (userData) => {
 };
 
 export const loginUser = async (userData) => {
-    const response = await fetch(`${API_URL}/auth/login`, {
+    const response = await fetch(`${API_BASE_URL}/auth/login`, {
         method: "POST",
         headers: {
             "Content-Type": "application/json"

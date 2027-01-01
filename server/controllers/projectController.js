@@ -6,9 +6,15 @@ const createProject = async (req, res) => {
     try {
         const { roomId, name } = req.body;
 
-        if (!roomId || !name) {
+        if(
+            typeof roomId !== "string" ||
+            !/^[a-f0-9]{8,32}$/i.test(roomId) ||
+            typeof name !== "string" ||
+            !name.trim() ||
+            name.trim().length > 80
+        ) {
             return res.status(400).json({
-                message: "Room ID and project name are required"
+                message: "A valid room ID and project name of 1–80 characters are required"
             });
         }
 
@@ -33,7 +39,7 @@ const createProject = async (req, res) => {
 
         const project = await Project.create({
             roomId: room._id,
-            name,
+            name:name.trim(),
             ownerId: req.userId
         });
 
@@ -51,6 +57,13 @@ const createProject = async (req, res) => {
 const getProjects = async (req, res) => {
     try {
         const { roomId } = req.params;
+
+        if(typeof roomId !== "string" || !/^[a-f0-9]{8,32}$/i.test(roomId))
+        {
+            return res.status(400).json({
+                message: "Room ID is invalid"
+            });
+        }
 
         const room = await Room.findOne({ roomId });
 

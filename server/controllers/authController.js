@@ -6,14 +6,36 @@ const register = async (req, res) => {
     try {
         const { username, email, password } = req.body;
 
-        if (!username || !email || !password) {
+        if(
+            typeof username !== "string" ||
+            typeof email !== "string" ||
+            typeof password !== "string"
+        ) {
             return res.status(400).json({
-                message: "All fields are required"
+                message: "Username, email, and password are required"
+            });
+        }
+
+        const normalizedUsername = username.trim();
+        const normalizedEmail = email.trim().toLowerCase();
+        const passwordBytes = Buffer.byteLength(password,"utf8");
+
+        if(
+            normalizedUsername.length < 3 ||
+            normalizedUsername.length > 32 ||
+            normalizedEmail.length > 254 ||
+            !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) ||
+            passwordBytes < 8 ||
+            passwordBytes > 72
+        )
+        {
+            return res.status(400).json({
+                message: "Use a 3–32 character username, a valid email address, and a password of 8–72 bytes"
             });
         }
 
         const existingUser = await User.findOne({
-            $or: [{ username }, { email }]
+            $or: [{ username:normalizedUsername }, { email:normalizedEmail }]
         });
 
         if (existingUser) {
@@ -25,8 +47,8 @@ const register = async (req, res) => {
         const hashedPassword = await bcrypt.hash(password, 10);
 
         const user = await User.create({
-            username,
-            email,
+            username:normalizedUsername,
+            email:normalizedEmail,
             password: hashedPassword
         });
 
@@ -39,6 +61,13 @@ const register = async (req, res) => {
             }
         });
     } catch (error) {
+        if(error.code === 11000)
+        {
+            return res.status(409).json({
+                message: "Username or email already exists"
+            });
+        }
+
         res.status(500).json({
             message: "Server error"
         });
@@ -49,7 +78,19 @@ const login = async (req, res) => {
     try {
         const { email, password } = req.body;
 
-        const user = await User.findOne({ email });
+        if(
+            typeof email !== "string" ||
+            typeof password !== "string" ||
+            email.trim().length > 254 ||
+            Buffer.byteLength(password,"utf8") > 72
+        )
+        {
+            return res.status(400).json({
+                message: "Email and password are required"
+            });
+        }
+
+        const user = await User.findOne({ email:email.trim().toLowerCase() });
 
         if (!user || !(await bcrypt.compare(password, user.password))) {
             return res.status(401).json({

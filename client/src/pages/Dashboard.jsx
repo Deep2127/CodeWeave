@@ -1,6 +1,7 @@
 
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import { API_BASE_URL } from "../services/apiConfig";
 
 function Dashboard()
 {
@@ -20,7 +21,7 @@ function Dashboard()
                 }
 
                 const response = await fetch(
-                    "http://localhost:5000/api/rooms",
+                    `${API_BASE_URL}/rooms`,
                     {
                         headers:{
                             Authorization:`Bearer ${token}`
@@ -55,7 +56,7 @@ function Dashboard()
             const token = localStorage.getItem("token");
 
             const response = await fetch(
-                "http://localhost:5000/api/rooms",
+                `${API_BASE_URL}/rooms`,
                 {
                     method:"POST",
                     headers:{
@@ -102,7 +103,7 @@ function Dashboard()
             const token = localStorage.getItem("token");
 
             const response = await fetch(
-                `http://localhost:5000/api/rooms/${encodeURIComponent(roomId.trim())}/join`,
+                `${API_BASE_URL}/rooms/${encodeURIComponent(roomId.trim())}/join`,
                 {
                     method:"POST",
                     headers:{

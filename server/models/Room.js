@@ -5,7 +5,10 @@ const roomSchema = new mongoose.Schema(
         roomId: {
             type: String,
             required: true,
-            unique: true
+            unique: true,
+            minlength: 8,
+            maxlength: 32,
+            match: /^[a-f0-9]+$/i
         },
 
         ownerId: {

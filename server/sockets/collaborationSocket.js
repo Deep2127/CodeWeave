@@ -13,6 +13,7 @@ const File = require("../models/File");
 const Project = require("../models/Project");
 const RoomMember = require("../models/RoomMember");
 const User = require("../models/User");
+const { corsOptions,isAllowedOrigin } = require("../config/cors");
 
 const fileRoom = fileId => `file:${fileId}`;
 const projectRoom = projectId => `project:${projectId}`;
@@ -218,8 +219,9 @@ function removeSocketAwareness(socket,fileId)
 function attachCollaborationSockets(httpServer)
 {
     const io = new Server(httpServer,{
-        cors:{
-            origin:"*"
+        cors:corsOptions,
+        allowRequest:(request,callback) => {
+            callback(null,isAllowedOrigin(request.headers.origin));
         }
     });
 
@@ -506,7 +508,34 @@ function attachCollaborationSockets(httpServer)
         });
     });
 
-    return io;
+    async function flushPendingSaves()
+    {
+        const fileIds = Array.from(documents.keys());
+        const results = await Promise.allSettled(
+            fileIds.map(fileId => flushSave(fileId))
+        );
+        const failures = results.filter(result => result.status === "rejected");
+
+        for(const result of failures)
+            console.error("Unable to flush a collaborative document during shutdown:",result.reason?.message || result.reason);
+
+        if(failures.length > 0)
+            throw new Error(`${failures.length} collaborative document(s) could not be saved during shutdown`);
+
+        for(const awareness of awarenessInstances.values())
+            awareness.destroy();
+
+        for(const doc of documents.values())
+            doc.destroy();
+
+        awarenessInstances.clear();
+        documents.clear();
+    }
+
+    return {
+        io,
+        flushPendingSaves
+    };
 }
 
 module.exports = attachCollaborationSockets;
