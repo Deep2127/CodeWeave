@@ -10,6 +10,7 @@ import {
 } from "y-protocols/awareness";
 import { MonacoBinding } from "y-monaco";
 import { Link, useParams } from "react-router-dom";
+import { API_URL, API_BASE_URL } from "../services/apiConfig";
 
 function updateRemoteCursorStyles(awareness,localSocketId)
 {
@@ -291,7 +292,7 @@ function Project()
             return;
         }
 
-        const socket = io("http://localhost:5000",{
+        const socket = io(API_URL,{
             auth:{ token }
         });
 
@@ -436,7 +437,7 @@ function Project()
                 }
 
                 const response = await fetch(
-                    `http://localhost:5000/api/files/${projectId}`,
+                    `${API_BASE_URL}/files/${projectId}`,
                     { headers:getHeaders() }
                 );
 
@@ -523,7 +524,7 @@ function Project()
         docRef.current = doc;
         awarenessRef.current = awareness;
 
-        const socket = io("http://localhost:5000",{
+        const socket = io(API_URL,{
             auth:{ token }
         });
 
@@ -785,7 +786,7 @@ function Project()
         try
         {
             const response = await fetch(
-                "http://localhost:5000/api/files",
+                `${API_BASE_URL}/files`,
                 {
                     method:"POST",
                     headers:{
@@ -881,7 +882,7 @@ function Project()
         try
         {
             const response = await fetch(
-                `http://localhost:5000/api/files/${selectedFile._id}/rename`,
+                `${API_BASE_URL}/files/${selectedFile._id}/rename`,
                 {
                     method:"PATCH",
                     headers:{
@@ -929,7 +930,7 @@ function Project()
         try
         {
             const response = await fetch(
-                `http://localhost:5000/api/files/${selectedFile._id}`,
+                `${API_BASE_URL}/files/${selectedFile._id}`,
                 {
                     method:"DELETE",
                     headers:getHeaders()
@@ -996,7 +997,7 @@ function Project()
         try
         {
             const response = await fetch(
-                "http://localhost:5000/api/execute",
+                `${API_BASE_URL}/execute`,
                 {
                     method:"POST",
                     headers:{

@@ -15,13 +15,19 @@ const RoomMember = require("../models/RoomMember");
 const User = require("../models/User");
 const { corsOptions,isAllowedOrigin } = require("../config/cors");
 
+const IDLE_TIMEOUT = 60000;
+
 const fileRoom = fileId => `file:${fileId}`;
 const projectRoom = projectId => `project:${projectId}`;
 
 const documents = new Map();
+const documentInitializations = new Map();
 const awarenessInstances = new Map();
 const saveTimers = new Map();
 const saveQueues = new Map();
+const idleCleanupTimers = new Map();
+const evictionTasks = new Map();
+const deletingFiles = new Set();
 
 async function verifyProjectAccess(projectId,userId)
 {
@@ -58,76 +64,132 @@ async function verifyFileAccess(fileId,userId)
 
 async function getDocument(fileId)
 {
+    if(deletingFiles.has(fileId))
+        throw new Error("File is being deleted");
+
+    const eviction = evictionTasks.get(fileId);
+
+    if(eviction)
+    {
+        await eviction;
+        return getDocument(fileId);
+    }
+
     if(documents.has(fileId))
         return documents.get(fileId);
 
-    const file = await File.findById(fileId);
+    if(documentInitializations.has(fileId))
+        return documentInitializations.get(fileId);
 
-    if(!file)
-        throw new Error("File not found");
+    const initialization = (async () => {
+        try
+        {
+            const file = await File.findById(fileId);
 
-    const doc = new Y.Doc();
+            if(!file || deletingFiles.has(fileId))
+                throw new Error("File not found or is being deleted");
 
-    doc.getText("content").insert(
-        0,
-        file.content || ""
-    );
+            const doc = new Y.Doc();
 
-    documents.set(fileId,doc);
+            doc.getText("content").insert(
+                0,
+                file.content || ""
+            );
 
-    return doc;
+            documents.set(fileId,doc);
+
+            return doc;
+        }
+        finally
+        {
+            documentInitializations.delete(fileId);
+        }
+    })();
+
+    documentInitializations.set(fileId,initialization);
+
+    return initialization;
 }
 
 async function getAwareness(fileId)
 {
+    if(deletingFiles.has(fileId))
+        throw new Error("File is being deleted");
+
+    const eviction = evictionTasks.get(fileId);
+
+    if(eviction)
+    {
+        await eviction;
+        return getAwareness(fileId);
+    }
+
     if(awarenessInstances.has(fileId))
         return awarenessInstances.get(fileId);
 
     const doc = await getDocument(fileId);
-    const awareness = new Awareness(doc);
 
+    if(deletingFiles.has(fileId))
+        throw new Error("File is being deleted");
+
+    if(awarenessInstances.has(fileId))
+        return awarenessInstances.get(fileId);
+
+    const awareness = new Awareness(doc);
     awarenessInstances.set(fileId,awareness);
 
     return awareness;
 }
 
+function queueSave(fileId,doc)
+{
+    const previousSave = saveQueues.get(fileId) || Promise.resolve();
+
+    const nextSave = previousSave
+        .catch(() => {})
+        .then(async () => {
+            if(deletingFiles.has(fileId))
+                return;
+
+            await File.findByIdAndUpdate(
+                fileId,
+                {
+                    $set:{
+                        content:doc.getText("content").toString()
+                    },
+                    $inc:{
+                        revision:1
+                    }
+                }
+            );
+        });
+
+    saveQueues.set(fileId,nextSave);
+
+    nextSave.finally(() => {
+        if(saveQueues.get(fileId) === nextSave)
+            saveQueues.delete(fileId);
+    });
+
+    return nextSave;
+}
+
 function scheduleSave(fileId,doc)
 {
+    if(deletingFiles.has(fileId))
+        return;
+
     if(saveTimers.has(fileId))
         clearTimeout(saveTimers.get(fileId));
 
     const timer = setTimeout(() => {
         saveTimers.delete(fileId);
 
-        const previousSave = saveQueues.get(fileId) || Promise.resolve();
-
-        const nextSave = previousSave
-            .catch(() => {})
-            .then(async () => {
-                await File.findByIdAndUpdate(
-                    fileId,
-                    {
-                        $set:{
-                            content:doc.getText("content").toString()
-                        },
-                        $inc:{
-                            revision:1
-                        }
-                    }
-                );
-            })
-            .catch(error => {
-                console.error(
-                    `Yjs persistence failed for ${fileId}:`,
-                    error.message
-                );
-            });
-
-        saveQueues.set(fileId,nextSave);
-
-        nextSave.finally(() => {
-            if(saveQueues.get(fileId) === nextSave)
-                saveQueues.delete(fileId);
+        queueSave(fileId,doc).catch(error => {
+            console.error(
+                `Yjs persistence failed for ${fileId}:`,
+                error.message
+            );
         });
     },500);
 
@@ -146,37 +208,177 @@ async function flushSave(fileId)
 
     const doc = documents.get(fileId);
 
-    if(!doc)
+    if(doc && !deletingFiles.has(fileId))
+        await queueSave(fileId,doc);
+    else
+    {
+        const pendingSave = saveQueues.get(fileId);
+
+        if(pendingSave)
+            await pendingSave;
+    }
+}
+
+function cancelIdleCleanup(fileId)
+{
+    const timer = idleCleanupTimers.get(fileId);
+
+    if(timer)
+    {
+        clearTimeout(timer);
+        idleCleanupTimers.delete(fileId);
+    }
+}
+
+function scheduleIdleCleanup(io,fileId)
+{
+    const id = String(fileId);
+
+    if(!id || deletingFiles.has(id))
         return;
 
-    const previousSave = saveQueues.get(fileId) || Promise.resolve();
+    cancelIdleCleanup(id);
 
-    const nextSave = previousSave
-        .catch(() => {})
-        .then(async () => {
-            await File.findByIdAndUpdate(
-                fileId,
+    const timer = setTimeout(async () => {
+        idleCleanupTimers.delete(id);
+
+        const room = io.sockets.adapter.rooms.get(fileRoom(id));
+
+        if(room && room.size > 0)
+            return;
+
+        if(deletingFiles.has(id))
+            return;
+
+        const eviction = (async () => {
+            try
+            {
+                const currentRoom = io.sockets.adapter.rooms.get(fileRoom(id));
+
+                if(currentRoom && currentRoom.size > 0)
+                    return;
+
+                await flushSave(id);
+
+                const roomAfterSave = io.sockets.adapter.rooms.get(fileRoom(id));
+
+                if(roomAfterSave && roomAfterSave.size > 0)
+                    return;
+
+                if(deletingFiles.has(id))
+                    return;
+
+                const awareness = awarenessInstances.get(id);
+
+                if(awareness)
                 {
-                    $set:{
-                        content:doc.getText("content").toString()
-                    },
-                    $inc:{
-                        revision:1
-                    }
+                    awareness.destroy();
+                    awarenessInstances.delete(id);
                 }
-            );
-        });
 
-    saveQueues.set(fileId,nextSave);
+                const doc = documents.get(id);
+
+                if(doc)
+                {
+                    doc.destroy();
+                    documents.delete(id);
+                }
+
+                saveQueues.delete(id);
+
+                console.log(`Evicted inactive collaborative document: ${id}`);
+            }
+            catch(error)
+            {
+                console.error(
+                    `Unable to evict inactive document ${id}:`,
+                    error.message
+                );
+            }
+        })();
+
+        evictionTasks.set(id,eviction);
+
+        try
+        {
+            await eviction;
+        }
+        finally
+        {
+            if(evictionTasks.get(id) === eviction)
+                evictionTasks.delete(id);
+        }
+    },IDLE_TIMEOUT);
+
+    idleCleanupTimers.set(id,timer);
+}
+
+async function cleanupFile(fileId)
+{
+    const id = String(fileId);
+
+    if(deletingFiles.has(id))
+        throw new Error("File cleanup is already in progress");
+
+    deletingFiles.add(id);
+
+    cancelIdleCleanup(id);
 
     try
     {
-        await nextSave;
+        const eviction = evictionTasks.get(id);
+
+        if(eviction)
+            await eviction;
+
+        const initialization = documentInitializations.get(id);
+
+        if(initialization)
+        {
+            try
+            {
+                await initialization;
+            }
+            catch
+            {
+            }
+        }
+
+        const timer = saveTimers.get(id);
+
+        if(timer)
+        {
+            clearTimeout(timer);
+            saveTimers.delete(id);
+        }
+
+        const pendingSave = saveQueues.get(id);
+
+        if(pendingSave)
+            await pendingSave;
+
+        const awareness = awarenessInstances.get(id);
+
+        if(awareness)
+        {
+            awareness.destroy();
+            awarenessInstances.delete(id);
+        }
+
+        const doc = documents.get(id);
+
+        if(doc)
+        {
+            doc.destroy();
+            documents.delete(id);
+        }
+
+        saveQueues.delete(id);
     }
-    finally
+    catch(error)
     {
-        if(saveQueues.get(fileId) === nextSave)
-            saveQueues.delete(fileId);
+        deletingFiles.delete(id);
+        throw error;
     }
 }
 
@@ -185,7 +387,7 @@ function removeSocketAwareness(socket,fileId)
     if(!fileId)
         return;
 
-    const awareness = awarenessInstances.get(fileId);
+    const awareness = awarenessInstances.get(String(fileId));
 
     if(!awareness)
         return;
@@ -206,7 +408,7 @@ function removeSocketAwareness(socket,fileId)
         socket
     );
 
-    socket.to(fileRoom(fileId)).emit(
+    socket.to(fileRoom(String(fileId))).emit(
         "file:awareness-update",
         {
             update:Array.from(
@@ -295,10 +497,28 @@ function attachCollaborationSockets(httpServer)
                     });
                 }
 
+                const id = String(fileId);
+
+                if(deletingFiles.has(id))
+                {
+                    return acknowledge({
+                        error:"File is being deleted"
+                    });
+                }
+
+                cancelIdleCleanup(id);
+
                 const file = await verifyFileAccess(
-                    fileId,
+                    id,
                     socket.userId
                 );
+
+                if(deletingFiles.has(id))
+                {
+                    return acknowledge({
+                        error:"File is being deleted"
+                    });
+                }
 
                 if(socket.activeFileRoom)
                 {
@@ -310,6 +530,14 @@ function attachCollaborationSockets(httpServer)
                     );
 
                     socket.leave(socket.activeFileRoom);
+
+                    scheduleIdleCleanup(
+                        io,
+                        previousFileId
+                    );
+
+                    socket.activeFileRoom = null;
+                    socket.activeFileId = null;
                 }
 
                 const user = await User.findById(
@@ -323,13 +551,22 @@ function attachCollaborationSockets(httpServer)
                     });
                 }
 
-                const doc = await getDocument(String(fileId));
-                const awareness = await getAwareness(String(fileId));
+                const doc = await getDocument(id);
+                const awareness = await getAwareness(id);
 
-                const room = fileRoom(String(fileId));
+                if(deletingFiles.has(id))
+                {
+                    return acknowledge({
+                        error:"File is being deleted"
+                    });
+                }
+
+                cancelIdleCleanup(id);
+
+                const room = fileRoom(id);
 
                 socket.activeFileRoom = room;
-                socket.activeFileId = String(fileId);
+                socket.activeFileId = id;
                 socket.join(room);
 
                 const awarenessClients = Array.from(
@@ -365,11 +602,19 @@ function attachCollaborationSockets(httpServer)
             try
             {
                 const { fileId,update } = data;
+                const id = String(fileId || "");
 
-                if(!fileId || socket.activeFileRoom !== fileRoom(String(fileId)))
+                if(!id || socket.activeFileRoom !== fileRoom(id))
                 {
                     return acknowledge({
                         error:"Join this file before editing"
+                    });
+                }
+
+                if(deletingFiles.has(id))
+                {
+                    return acknowledge({
+                        error:"File is being deleted"
                     });
                 }
 
@@ -389,11 +634,18 @@ function attachCollaborationSockets(httpServer)
                 }
 
                 await verifyFileAccess(
-                    fileId,
+                    id,
                     socket.userId
                 );
 
-                const doc = documents.get(String(fileId));
+                if(deletingFiles.has(id))
+                {
+                    return acknowledge({
+                        error:"File is being deleted"
+                    });
+                }
+
+                const doc = documents.get(id);
 
                 if(!doc)
                 {
@@ -407,15 +659,15 @@ function attachCollaborationSockets(httpServer)
                     new Uint8Array(update)
                 );
 
-                socket.to(fileRoom(String(fileId))).emit(
+                socket.to(fileRoom(id)).emit(
                     "file:y-update",
                     {
-                        fileId,
+                        fileId:id,
                         update
                     }
                 );
 
-                scheduleSave(String(fileId),doc);
+                scheduleSave(id,doc);
 
                 acknowledge({
                     ok:true
@@ -433,14 +685,22 @@ function attachCollaborationSockets(httpServer)
             try
             {
                 const { fileId,update } = data;
+                const id = String(fileId || "");
 
                 if(
-                    !fileId ||
-                    socket.activeFileRoom !== fileRoom(String(fileId))
+                    !id ||
+                    socket.activeFileRoom !== fileRoom(id)
                 )
                 {
                     return acknowledge({
                         error:"Join this file before sending presence updates"
+                    });
+                }
+
+                if(deletingFiles.has(id))
+                {
+                    return acknowledge({
+                        error:"File is being deleted"
                     });
                 }
 
@@ -460,11 +720,18 @@ function attachCollaborationSockets(httpServer)
                 }
 
                 await verifyFileAccess(
-                    fileId,
+                    id,
                     socket.userId
                 );
 
-                const awareness = awarenessInstances.get(String(fileId));
+                if(deletingFiles.has(id))
+                {
+                    return acknowledge({
+                        error:"File is being deleted"
+                    });
+                }
+
+                const awareness = awarenessInstances.get(id);
 
                 if(!awareness)
                 {
@@ -479,7 +746,7 @@ function attachCollaborationSockets(httpServer)
                     socket
                 );
 
-                socket.to(fileRoom(String(fileId))).emit(
+                socket.to(fileRoom(id)).emit(
                     "file:awareness-update",
                     { update }
                 );
@@ -496,12 +763,24 @@ function attachCollaborationSockets(httpServer)
             }
         });
 
-        socket.on("disconnect",() => {
-            removeSocketAwareness(
-                socket,
-                socket.activeFileId
-            );
+        socket.on("disconnecting",() => {
+            const fileId = socket.activeFileId;
 
+            if(fileId)
+            {
+                removeSocketAwareness(
+                    socket,
+                    fileId
+                );
+
+                scheduleIdleCleanup(
+                    io,
+                    fileId
+                );
+            }
+        });
+
+        socket.on("disconnect",() => {
             socket.activeFileRoom = null;
             socket.activeFileId = null;
             socket.activeProjectRoom = null;
@@ -510,17 +789,33 @@ function attachCollaborationSockets(httpServer)
 
     async function flushPendingSaves()
     {
+        for(const timer of idleCleanupTimers.values())
+            clearTimeout(timer);
+
+        idleCleanupTimers.clear();
+
         const fileIds = Array.from(documents.keys());
+
         const results = await Promise.allSettled(
             fileIds.map(fileId => flushSave(fileId))
         );
+
         const failures = results.filter(result => result.status === "rejected");
 
         for(const result of failures)
-            console.error("Unable to flush a collaborative document during shutdown:",result.reason?.message || result.reason);
+        {
+            console.error(
+                "Unable to flush a collaborative document during shutdown:",
+                result.reason?.message || result.reason
+            );
+        }
 
         if(failures.length > 0)
-            throw new Error(`${failures.length} collaborative document(s) could not be saved during shutdown`);
+        {
+            throw new Error(
+                `${failures.length} collaborative document(s) could not be saved during shutdown`
+            );
+        }
 
         for(const awareness of awarenessInstances.values())
             awareness.destroy();
@@ -530,11 +825,16 @@ function attachCollaborationSockets(httpServer)
 
         awarenessInstances.clear();
         documents.clear();
+        documentInitializations.clear();
+        saveTimers.clear();
+        saveQueues.clear();
+        evictionTasks.clear();
     }
 
     return {
         io,
-        flushPendingSaves
+        flushPendingSaves,
+        cleanupFile
     };
 }
 

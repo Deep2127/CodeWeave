@@ -256,6 +256,11 @@ const deleteFile = async (req,res) =>
             });
         }
 
+        const cleanupCollaborativeFile = req.app.get("cleanupCollaborativeFile");
+
+        if(typeof cleanupCollaborativeFile === "function")
+            await cleanupCollaborativeFile(String(fileId));
+
         await File.findByIdAndDelete(fileId);
 
         broadcastFileEvent(
@@ -271,8 +276,10 @@ const deleteFile = async (req,res) =>
     }
     catch(error)
     {
+        console.error("Delete file failed:",error.message);
+
         res.status(500).json({
-            message:"Server error"
+            message:"Unable to delete file"
         });
     }
 };
